@@ -140,6 +140,8 @@ class TokenFactoryClient:
         tier_alias: str,
         messages: list[dict[str, Any]],
         task_meta: dict[str, Any] | None = None,
+        tools: tuple[dict[str, Any], ...] = (),
+        response_format: dict[str, Any] | None = None,
         temperature: float = 0.0,
         max_tokens: int = 1024,
     ) -> CompletionResult:
@@ -151,14 +153,17 @@ class TokenFactoryClient:
         if self.force_offline:
             return self._simulate_completion(tier, messages, task_meta or {})
 
-        body = json.dumps(
-            {
-                "model": tier.model_id,
-                "messages": messages,
-                "temperature": temperature,
-                "max_tokens": max_tokens,
-            }
-        ).encode("utf-8")
+        payload_obj: dict[str, Any] = {
+            "model": tier.model_id,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if tools:
+            payload_obj["tools"] = list(tools)
+        if response_format is not None:
+            payload_obj["response_format"] = response_format
+        body = json.dumps(payload_obj).encode("utf-8")
         req = urllib.request.Request(
             f"{self.base_url}/chat/completions",
             data=body,

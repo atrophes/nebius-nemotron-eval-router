@@ -146,8 +146,9 @@ class RouterTelemetry:
             lines.append("| Task ID | Strategy | Status | Selected Tier | Hops | Cost (USD) | Savings | Trace SHA-256 |")
             lines.append("| --- | --- | --- | --- | ---: | ---: | ---: | --- |")
             for tr in snap["recent_traces"][:15]:
+                tid = str(tr["task_id"]).replace("`", "'").replace("|", "\\|").replace("\r", " ").replace("\n", " ")
                 lines.append(
-                    f"| `{tr['task_id']}` | `{tr['strategy']}` | `{tr['status']}` | `{tr['selected_tier']}` | "
+                    f"| `{tid}` | `{tr['strategy']}` | `{tr['status']}` | `{tr['selected_tier']}` | "
                     f"{tr['hops']} | ${tr['cost_usd']} | {tr['savings_pct']}% | `{tr['trace_sha256'][:12]}` |"
                 )
         return "\n".join(lines) + "\n"
@@ -494,9 +495,10 @@ class StudioHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "service": "nemotronspec",
-                    "version": "0.5.0",
+                    "version": "0.6.0",
                     "mode": self.client.mode,
                     "circuit_failures": self.router.get_circuit_snapshot(),
+                    "circuit_states": self.router.get_circuit_states(),
                 },
             )
             return
@@ -513,6 +515,10 @@ class StudioHandler(BaseHTTPRequestHandler):
             return
         if req_path == "/api/traces":
             snap = self.telemetry.snapshot()
+            raw_status = (query.get("status") or [None])[0]
+            if raw_status is not None:
+                want_status = raw_status.strip().upper()
+                snap["recent_traces"] = [tr for tr in snap["recent_traces"] if tr["status"] == want_status]
             raw_limit = (query.get("limit") or [None])[0]
             if raw_limit is not None:
                 try:
@@ -522,6 +528,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                     return
                 snap["recent_traces"] = snap["recent_traces"][:limit]
             snap["circuit_failures"] = self.router.get_circuit_snapshot()
+            snap["circuit_states"] = self.router.get_circuit_states()
             self._send_json(HTTPStatus.OK, snap)
             return
         if req_path == "/v1/models":
@@ -554,7 +561,21 @@ class StudioHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, run_benchmark(self.client))
             return
         if req_path == "/api/export/report":
-            md = self.telemetry.export_markdown_report(run_benchmark(self.client))
+            fmt = ((query.get("format") or ["md"])[0]).strip().lower()
+            bench = run_benchmark(self.client)
+            if fmt == "json":
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "service": "nemotronspec",
+                        "version": "0.6.0",
+                        "benchmark": bench,
+                        "telemetry": self.telemetry.snapshot(),
+                        "circuit_states": self.router.get_circuit_states(),
+                    },
+                )
+                return
+            md = self.telemetry.export_markdown_report(bench)
             raw = md.encode("utf-8")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/markdown; charset=utf-8")
@@ -612,15 +633,36 @@ class StudioHandler(BaseHTTPRequestHandler):
             if not max_budget.is_finite() or max_budget <= Decimal("0"):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "max_budget_usd_must_be_positive"})
                 return
+            raw_req_keys = body.get("required_keys")
+            if raw_req_keys is not None and not isinstance(raw_req_keys, list):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "required_keys_must_be_list"})
+                return
+            raw_req_types = body.get("required_types")
+            if raw_req_types is not None and not isinstance(raw_req_types, dict):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "required_types_must_be_object"})
+                return
+            raw_allowed_tools = body.get("allowed_tools")
+            if raw_allowed_tools is not None and not isinstance(raw_allowed_tools, list):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "allowed_tools_must_be_list"})
+                return
+            raw_task_meta = body.get("task_meta")
+            if raw_task_meta is not None and not isinstance(raw_task_meta, dict):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "task_meta_must_be_object"})
+                return
+            raw_tools = body.get("tools")
+            if raw_tools is not None and (not isinstance(raw_tools, list) or not all(isinstance(t, dict) for t in raw_tools)):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "tools_must_be_object_list"})
+                return
             contract = TaskContract(
                 task_id=str(body.get("task_id", "custom-task")),
                 kind=kind,
                 messages=[{"role": "user", "content": str(body.get("prompt", ""))}],
-                required_keys=tuple(body.get("required_keys") or ()),
-                required_types=dict(body.get("required_types") or {}),
-                allowed_tools=tuple(body.get("allowed_tools") or ()),
+                required_keys=tuple(str(k) for k in (raw_req_keys or ())),
+                required_types=dict(raw_req_types or {}),
+                allowed_tools=tuple(str(t) for t in (raw_allowed_tools or ())),
+                tools=tuple(raw_tools or ()),
                 max_budget_usd=max_budget,
-                task_meta=dict(body.get("task_meta") or {}),
+                task_meta=dict(raw_task_meta or {}),
             )
             decision = self.router.route(contract, strategy=strategy)
             self.telemetry.record(decision)
@@ -690,10 +732,17 @@ class StudioHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": "max_budget_usd must be positive", "type": "invalid_request_error"}})
             return
 
+        raw_tools = body.get("tools")
+        if raw_tools is not None and (not isinstance(raw_tools, list) or not all(isinstance(t, dict) for t in raw_tools)):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": "tools must be an array of objects", "type": "invalid_request_error"}})
+            return
+        raw_response_format = body.get("response_format")
+        if raw_response_format is not None and not isinstance(raw_response_format, dict):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": "response_format must be an object", "type": "invalid_request_error"}})
+            return
         tool_names = [
             t.get("function", {}).get("name") or t.get("name")
-            for t in (body.get("tools") or [])
-            if isinstance(t, dict)
+            for t in (raw_tools or [])
         ]
         allowed_tools = tuple(meta.get("allowed_tools") or [name for name in tool_names if name])
         task_meta = dict(meta.get("task_meta") or {"kind": kind})
@@ -706,6 +755,8 @@ class StudioHandler(BaseHTTPRequestHandler):
             required_keys=tuple(meta.get("required_keys") or ()),
             required_types=dict(meta.get("required_types") or {}),
             allowed_tools=allowed_tools,
+            tools=tuple(raw_tools or ()),
+            response_format=raw_response_format,
             max_budget_usd=max_budget,
             task_meta=task_meta,
         )

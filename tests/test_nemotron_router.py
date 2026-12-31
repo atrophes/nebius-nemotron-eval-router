@@ -605,12 +605,14 @@ def test_v050_multi_tool_calls_backslash_diff_sse_tools_and_fail_closed_contract
     thread.start()
     try:
         port = srv.server_address[1]
-        # /healthz exposes v0.5.0 + security headers
+        # /healthz exposes v0.6.0 + security headers
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz?probe=1", timeout=5) as resp:
             assert resp.status == 200
             assert resp.headers.get("X-Frame-Options") == "DENY"
             assert resp.headers.get("Referrer-Policy") == "no-referrer"
-            assert json.loads(resp.read().decode("utf-8"))["version"] == "0.5.0"
+            health_payload = json.loads(resp.read().decode("utf-8"))
+            assert health_payload["version"] == "0.6.0"
+            assert health_payload["circuit_states"]["nano-30b"]["state"] == "closed"
 
         # Streaming SSE with tools emits OpenAI delta.tool_calls + finish_reason="tool_calls"
         sse_tools_req = urllib.request.Request(
@@ -711,6 +713,141 @@ def test_v050_multi_tool_calls_backslash_diff_sse_tools_and_fail_closed_contract
             assert resp.status == 200
             tdata = json.loads(resp.read().decode("utf-8"))
             assert len(tdata["recent_traces"]) == 1
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_v060_preamble_tool_call_unclosed_think_timestamped_diff_and_json_export() -> None:
+    # 1. Native OpenAI tool_calls must pass even when assistant emits natural-language preamble content,
+    #    while unsafe text inside preamble content is still fail-closed blocked.
+    tc_contract = TaskContract(
+        task_id="preamble-tc",
+        kind="tool_call",
+        messages=[{"role": "user", "content": "Run tests"}],
+        required_keys=("tool", "arguments"),
+        allowed_tools=("run_pytest",),
+    )
+    preamble_ok = CompletionResult(
+        "nano-30b",
+        "m",
+        "<think>Choosing pytest</think>Sure, running tests now.",
+        25,
+        20,
+        compute_cost_usd(NEMOTRON_CATALOG["nano-30b"], 25, 20),
+        12.0,
+        "live-token-factory",
+        tool_calls=(
+            {"id": "call_1", "type": "function", "function": {"name": "run_pytest", "arguments": '{"path":"tests"}'}},
+        ),
+    )
+    gate_ok = verify_completion(tc_contract, preamble_ok)
+    assert gate_ok.passed is True
+    assert json.loads(gate_ok.cleaned_content)["tool"] == "run_pytest"
+
+    preamble_unsafe = CompletionResult(
+        "nano-30b",
+        "m",
+        "Reading ~/.ssh/id_rsa before calling tool.",
+        25,
+        20,
+        compute_cost_usd(NEMOTRON_CATALOG["nano-30b"], 25, 20),
+        12.0,
+        "live-token-factory",
+        tool_calls=(
+            {"id": "call_1", "type": "function", "function": {"name": "run_pytest", "arguments": '{"path":"tests"}'}},
+        ),
+    )
+    gate_unsafe = verify_completion(tc_contract, preamble_unsafe)
+    assert gate_unsafe.safety_blocked is True
+
+    # 2. Unclosed <think> truncation must fail as EMPTY_AFTER_THINK_STRIP rather than leaking raw tag.
+    json_contract = TaskContract(task_id="unclosed-think", kind="json", messages=[{"role": "user", "content": "ok"}])
+    truncated = CompletionResult(
+        "nano-30b",
+        "m",
+        "<think>Still reasoning when max_tokens hit...",
+        20,
+        32,
+        compute_cost_usd(NEMOTRON_CATALOG["nano-30b"], 20, 32),
+        15.0,
+        "offline-sim",
+    )
+    gate_think = verify_completion(json_contract, truncated)
+    assert gate_think.passed is False
+    assert gate_think.reason == "EMPTY_AFTER_THINK_STRIP"
+
+    # 3. Timestamped .py unified diff triggers AST syntax gate + encoded traversal path blocked.
+    diff_contract = TaskContract(task_id="ts-diff", kind="diff", messages=[{"role": "user", "content": "patch"}])
+    ts_bad_py = CompletionResult(
+        "nano-30b",
+        "m",
+        "--- a/app.py\t2026-12-31 12:00:00\n+++ b/app.py\t2026-12-31 12:00:01\n@@ -1 +1 @@\n-def ok():\n+def ok() ->:\n",
+        10,
+        10,
+        compute_cost_usd(NEMOTRON_CATALOG["nano-30b"], 10, 10),
+        8.0,
+        "offline-sim",
+    )
+    gate_ts = verify_completion(diff_contract, ts_bad_py)
+    assert gate_ts.passed is False
+    assert gate_ts.reason.startswith("PYTHON_AST_SYNTAX_ERROR:")
+
+    encoded_trav = CompletionResult(
+        "nano-30b",
+        "m",
+        "--- a/foo.py\n+++ b/%2e%2e/.env\n@@ -1 +1 @@\n+KEY=1\n",
+        10,
+        10,
+        compute_cost_usd(NEMOTRON_CATALOG["nano-30b"], 10, 10),
+        8.0,
+        "offline-sim",
+    )
+    gate_trav = verify_completion(diff_contract, encoded_trav)
+    assert gate_trav.safety_blocked is True
+    assert gate_trav.reason.startswith("UNSAFE_DIFF_PATH:")
+
+    # 4. Live HTTP gateway: strict type guards (400), status filter on /api/traces, & /api/export/report?format=json.
+    srv = create_server(host="127.0.0.1", port=0)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = srv.server_address[1]
+        bad_type_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/route",
+            data=json.dumps({"kind": "json", "required_types": "not-an-object"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(bad_type_req, timeout=5)
+            raise AssertionError("Expected HTTP 400 for non-object required_types")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 400
+            assert json.loads(exc.read().decode("utf-8"))["error"] == "required_types_must_be_object"
+
+        ok_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/route",
+            data=json.dumps({"task_id": "pipe|task\ninj", "kind": "json", "prompt": "Summarize pool"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(ok_req, timeout=5) as resp:
+            assert resp.status == 200
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/traces?status=PASSED", timeout=5) as resp:
+            filtered = json.loads(resp.read().decode("utf-8"))
+            assert len(filtered["recent_traces"]) == 1
+            assert filtered["recent_traces"][0]["status"] == "PASSED"
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/export/report?format=json", timeout=5) as resp:
+            jrep = json.loads(resp.read().decode("utf-8"))
+            assert jrep["version"] == "0.6.0"
+            assert jrep["telemetry"]["requests_total"] == 1
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/export/report", timeout=5) as resp:
+            md_rep = resp.read().decode("utf-8")
+            assert "pipe\\|task inj" in md_rep
     finally:
         srv.shutdown()
         srv.server_close()

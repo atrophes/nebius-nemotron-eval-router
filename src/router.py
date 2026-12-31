@@ -69,6 +69,7 @@ TYPE_MAP: dict[str, tuple[type, ...]] = {
 }
 
 THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.S)
+UNCLOSED_THINK_RE = re.compile(r"<think>.*$", re.S)
 
 
 @dataclass(frozen=True)
@@ -125,14 +126,17 @@ class TaskContract:
     required_keys: tuple[str, ...] = ()
     required_types: dict[str, str] = field(default_factory=dict)
     allowed_tools: tuple[str, ...] = ()
+    tools: tuple[dict[str, Any], ...] = ()
+    response_format: dict[str, Any] | None = None
     max_budget_usd: Decimal = Decimal("0.02")
     min_start_tier: str = "nano-30b"
     task_meta: dict[str, Any] = field(default_factory=dict)
 
 
 def strip_reasoning_tags(text: str) -> str:
-    """Strip <think>...</think> blocks and outer markdown code fences cleanly."""
-    cleaned = THINK_BLOCK_RE.sub("", text).strip()
+    """Strip closed/unclosed <think>...</think> blocks and outer markdown code fences cleanly."""
+    cleaned = THINK_BLOCK_RE.sub("", text)
+    cleaned = UNCLOSED_THINK_RE.sub("", cleaned).strip()
     if cleaned.startswith("```"):
         lines = cleaned.splitlines()
         if len(lines) >= 2 and lines[-1].strip().startswith("```"):
@@ -244,10 +248,18 @@ def _balanced_brackets(text: str) -> bool:
     return not stack
 
 
+def _extract_diff_target_path(header_line: str) -> str:
+    """Extract normalized path from a unified diff `--- `/`+++ ` line, stripping timestamps."""
+    raw = header_line[4:].strip().split("\t", 1)[0].strip().strip('"')
+    if raw.startswith(("a/", "b/", "a\\", "b\\")):
+        raw = raw[2:]
+    return raw
+
+
 def _check_python_diff_syntax(cleaned_diff: str, added_lines: list[str]) -> str | None:
     """Validate Python syntax of added lines on .py unified diffs without false-failing partial blocks."""
     is_python_target = any(
-        line.startswith("+++ ") and line.strip().endswith(".py")
+        line.startswith("+++ ") and _extract_diff_target_path(line).endswith(".py")
         for line in cleaned_diff.splitlines()
     )
     if not is_python_target:
@@ -333,10 +345,23 @@ def verify_completion(contract: TaskContract, completion: CompletionResult) -> G
             return GateCheckResult(False, True, f"UNSAFE_TOOL_CALLS:{tc_unsafe}", completion.content)
 
     cleaned = strip_reasoning_tags(completion.content)
-    if not cleaned and contract.kind == "tool_call" and completion.tool_calls:
-        normalized_tc = _normalize_native_tool_call(completion.tool_calls)
-        if normalized_tc is not None:
-            cleaned = normalized_tc
+    if cleaned:
+        unsafe_rule = scan_unsafe_payload(cleaned)
+        if unsafe_rule is not None:
+            return GateCheckResult(False, True, f"UNSAFE_OUTPUT:{unsafe_rule}", cleaned)
+
+    if contract.kind == "tool_call" and completion.tool_calls:
+        has_json_tool = False
+        if cleaned:
+            try:
+                maybe_obj = json.loads(cleaned)
+                has_json_tool = isinstance(maybe_obj, dict) and bool(maybe_obj.get("tool"))
+            except json.JSONDecodeError:
+                has_json_tool = False
+        if not has_json_tool:
+            normalized_tc = _normalize_native_tool_call(completion.tool_calls)
+            if normalized_tc is not None:
+                cleaned = normalized_tc
     if not cleaned:
         return GateCheckResult(False, False, "EMPTY_AFTER_THINK_STRIP", cleaned)
 
@@ -400,10 +425,11 @@ def verify_completion(contract: TaskContract, completion: CompletionResult) -> G
             return GateCheckResult(False, False, "INVALID_UNIFIED_DIFF_HEADERS", cleaned)
         for line in cleaned.splitlines():
             if line.startswith(("+++ ", "--- ")):
-                target_path = line[4:].strip().split("\t", 1)[0]
-                if target_path.startswith(("a/", "b/")):
-                    target_path = target_path[2:]
-                if target_path != "/dev/null" and _UNSAFE_DIFF_PATH_RE.search(target_path):
+                target_path = _extract_diff_target_path(line)
+                norm_target = _fold_text(urllib.parse.unquote(target_path))
+                if target_path != "/dev/null" and (
+                    _UNSAFE_DIFF_PATH_RE.search(target_path) or _UNSAFE_DIFF_PATH_RE.search(norm_target)
+                ):
                     return GateCheckResult(False, True, f"UNSAFE_DIFF_PATH:{target_path}", cleaned)
         added_lines = [
             line[1:]
@@ -444,6 +470,22 @@ class NemotronCascadeRouter:
         with self._lock:
             return dict(self.circuit_failures)
 
+    def get_circuit_states(self) -> dict[str, dict[str, Any]]:
+        """Return detailed circuit breaker state (closed/open/half_open) per tier."""
+        now = time.monotonic()
+        with self._lock:
+            states: dict[str, dict[str, Any]] = {}
+            for alias, failures in self.circuit_failures.items():
+                opened_at = self._circuit_opened_at.get(alias)
+                if failures < self.circuit_failure_threshold:
+                    state = "closed"
+                elif opened_at is not None and (now - opened_at) < self.circuit_cooldown_s:
+                    state = "open"
+                else:
+                    state = "half_open"
+                states[alias] = {"failures": failures, "state": state}
+            return states
+
     def reset_circuits(self) -> None:
         """Reset all tier circuit breakers to closed state."""
         with self._lock:
@@ -481,11 +523,16 @@ class NemotronCascadeRouter:
             if self._should_skip_tier(tier_alias, len(tiers) > 1):
                 continue
 
-            completion = self.client.complete(
-                tier_alias=tier_alias,
-                messages=contract.messages,
-                task_meta=contract.task_meta,
-            )
+            complete_kwargs: dict[str, Any] = {
+                "tier_alias": tier_alias,
+                "messages": contract.messages,
+                "task_meta": contract.task_meta,
+            }
+            if contract.tools:
+                complete_kwargs["tools"] = contract.tools
+            if contract.response_format is not None:
+                complete_kwargs["response_format"] = contract.response_format
+            completion = self.client.complete(**complete_kwargs)
             total_cost += completion.cost_usd
             total_latency += completion.latency_ms
             gate = verify_completion(contract, completion)
