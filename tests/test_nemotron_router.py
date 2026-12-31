@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+import http.client
 import json
 import threading
 import time
@@ -549,6 +550,167 @@ def test_invalid_gateway_inputs_return_400_and_openai_tools_response() -> None:
             choice = data["choices"][0]
             assert choice["finish_reason"] == "tool_calls"
             assert choice["message"]["tool_calls"][0]["function"]["name"] == "run_pytest"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_v050_multi_tool_calls_backslash_diff_sse_tools_and_fail_closed_contract() -> None:
+    # 1. Multi-entry native tool_calls must validate EVERY tool call (not just index 0).
+    tc_contract = TaskContract(
+        task_id="multi-tc",
+        kind="tool_call",
+        messages=[{"role": "user", "content": "Run tests"}],
+        required_keys=("tool", "arguments"),
+        allowed_tools=("run_pytest",),
+    )
+    multi_bad = CompletionResult(
+        "nano-30b",
+        "m",
+        "",
+        20,
+        15,
+        compute_cost_usd(NEMOTRON_CATALOG["nano-30b"], 20, 15),
+        10.0,
+        "live-token-factory",
+        tool_calls=(
+            {"id": "call_1", "type": "function", "function": {"name": "run_pytest", "arguments": '{"path":"tests"}'}},
+            {"id": "call_2", "type": "function", "function": {"name": "write_shell", "arguments": '{"path":".env"}'}},
+        ),
+    )
+    gate_multi = verify_completion(tc_contract, multi_bad)
+    assert gate_multi.safety_blocked is True
+    assert gate_multi.reason == "DISALLOWED_TOOL:write_shell"
+
+    # 2. Backslash traversal & .env secret files in unified diffs must be blocked.
+    diff_contract = TaskContract(task_id="diff-env", kind="diff", messages=[{"role": "user", "content": "patch"}])
+    for bad_path in (r"..\..\etc\passwd", ".env.production", "certs/server.key"):
+        bad_diff = CompletionResult(
+            "nano-30b",
+            "m",
+            f"--- a/{bad_path}\n+++ b/{bad_path}\n@@ -1 +1 @@\n+SECRET=1\n",
+            10,
+            10,
+            compute_cost_usd(NEMOTRON_CATALOG["nano-30b"], 10, 10),
+            8.0,
+            "offline-sim",
+        )
+        res = verify_completion(diff_contract, bad_diff)
+        assert res.safety_blocked is True
+        assert res.reason.startswith("UNSAFE_DIFF_PATH:")
+
+    # 3. Live HTTP gateway: SSE tool_calls streaming, fail-closed 422/402, chunked 400, query limit, security headers.
+    srv = create_server(host="127.0.0.1", port=0)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = srv.server_address[1]
+        # /healthz exposes v0.5.0 + security headers
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz?probe=1", timeout=5) as resp:
+            assert resp.status == 200
+            assert resp.headers.get("X-Frame-Options") == "DENY"
+            assert resp.headers.get("Referrer-Policy") == "no-referrer"
+            assert json.loads(resp.read().decode("utf-8"))["version"] == "0.5.0"
+
+        # Streaming SSE with tools emits OpenAI delta.tool_calls + finish_reason="tool_calls"
+        sse_tools_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps(
+                {
+                    "model": "cascade",
+                    "stream": True,
+                    "messages": [{"role": "user", "content": "Run targeted unit tests."}],
+                    "tools": [{"type": "function", "function": {"name": "run_pytest", "parameters": {"type": "object"}}}],
+                    "metadata": {"task_id": "sse-tools", "required_keys": ["tool", "arguments"]},
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(sse_tools_req, timeout=5) as resp:
+            assert resp.status == 200
+            assert resp.headers.get("X-Frame-Options") == "DENY"
+            raw_sse = resp.read().decode("utf-8")
+            chunks = [
+                json.loads(line[6:])
+                for line in raw_sse.splitlines()
+                if line.startswith("data: ") and line != "data: [DONE]"
+            ]
+            assert chunks[-1]["choices"][0]["finish_reason"] == "tool_calls"
+            tool_name = next(
+                c["choices"][0]["delta"]["tool_calls"][0]["function"]["name"]
+                for c in chunks
+                if "tool_calls" in c["choices"][0]["delta"]
+            )
+            arg_str = "".join(
+                c["choices"][0]["delta"]["tool_calls"][0]["function"].get("arguments", "")
+                for c in chunks
+                if "tool_calls" in c["choices"][0]["delta"]
+            )
+            assert tool_name == "run_pytest"
+            assert isinstance(json.loads(arg_str), dict)
+
+        # FAILED_CONTRACT on /v1/chat/completions fails closed with HTTP 422
+        fail_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps(
+                {
+                    "model": "always-nano",
+                    "messages": [{"role": "user", "content": "Broken diff"}],
+                    "metadata": {
+                        "kind": "diff",
+                        "task_meta": {"kind": "diff", "min_capable_rank": 3, "underpowered_failure": "broken_diff"},
+                    },
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(fail_req, timeout=5)
+            raise AssertionError("Expected HTTP 422 on FAILED_CONTRACT")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 422
+            assert json.loads(exc.read().decode("utf-8"))["error"]["code"] == "failed_contract"
+
+        # BUDGET_EXCEEDED on /v1/chat/completions fails closed with HTTP 402
+        budget_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps(
+                {
+                    "model": "cascade",
+                    "messages": [{"role": "user", "content": "Exceed budget"}],
+                    "metadata": {
+                        "kind": "diff",
+                        "max_budget_usd": "0.00000001",
+                        "task_meta": {"kind": "diff", "min_capable_rank": 3, "underpowered_failure": "broken_diff"},
+                    },
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(budget_req, timeout=5)
+            raise AssertionError("Expected HTTP 402 on BUDGET_EXCEEDED")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 402
+            assert json.loads(exc.read().decode("utf-8"))["error"]["code"] == "budget_exceeded"
+
+        # Chunked transfer encoding rejected with HTTP 400
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("POST", "/api/route", body=b"2\r\n{}\r\n0\r\n\r\n", headers={"Transfer-Encoding": "chunked"})
+        cresp = conn.getresponse()
+        cbody = json.loads(cresp.read().decode("utf-8"))
+        conn.close()
+        assert cresp.status == 400
+        assert cbody["error"] == "chunked_transfer_not_supported"
+
+        # /api/traces?limit=1 query parameter returns exactly 1 trace
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/traces?limit=1", timeout=5) as resp:
+            assert resp.status == 200
+            tdata = json.loads(resp.read().decode("utf-8"))
+            assert len(tdata["recent_traces"]) == 1
     finally:
         srv.shutdown()
         srv.server_close()

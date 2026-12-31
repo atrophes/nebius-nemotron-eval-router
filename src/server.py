@@ -11,6 +11,7 @@ import json
 import threading
 import time
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from src.benchmark import run_benchmark
 from src.router import NemotronCascadeRouter, RouteDecision, TaskContract
@@ -19,6 +20,11 @@ from src.token_factory import NEMOTRON_CATALOG, TokenFactoryClient
 MAX_BODY_BYTES = 1_048_576
 VALID_KINDS = {"json", "tool_call", "diff"}
 VALID_STRATEGIES = {"cascade", "always-nano", "always-lightning", "always-super", "always-ultra", "super-vl"}
+SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "no-referrer"),
+)
 
 
 class RouterTelemetry:
@@ -246,7 +252,13 @@ HTML_PAGE = """<!doctype html>
   </div>
 
   <div class="card">
-    <h2 style="margin-top:0;font-size:1.1rem">Interactive Cascade Playground &amp; Live Gateway Telemetry</h2>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px">
+      <h2 style="margin:0;font-size:1.1rem">Interactive Cascade Playground &amp; Live Gateway Telemetry</h2>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <span id="circuitBadge" class="badge PASSED">Circuits: Healthy</span>
+        <button id="resetCircuitsBtn" type="button" style="padding:6px 12px;font-size:0.82rem;background:#1e293b;border-color:#334155">Reset Circuits</button>
+      </div>
+    </div>
     <div id="liveStats" style="margin-bottom:12px;font-size:0.88rem;color:var(--muted)">Loading live gateway metrics...</div>
     <div class="controls">
       <div>
@@ -296,6 +308,7 @@ const promptEl = document.getElementById('prompt');
 const strategyEl = document.getElementById('strategy');
 const routeOut = document.getElementById('routeOut');
 const liveStatsEl = document.getElementById('liveStats');
+const circuitBadgeEl = document.getElementById('circuitBadge');
 const curlEl = document.getElementById('curlSnippet');
 
 function esc(v) {
@@ -336,6 +349,14 @@ async function refreshTelemetry() {
   const res = await fetch('/api/traces');
   const t = await res.json();
   liveStatsEl.textContent = `Live Requests: ${t.requests_total} | Passed: ${t.status_counts.PASSED || 0} | Blocked Unsafe: ${t.status_counts.BLOCKED_UNSAFE || 0} | Cumulative Spend: $${t.total_cost_usd} | Cumulative Saved vs Ultra: $${t.total_saved_usd}`;
+  const openCircuits = Object.entries(t.circuit_failures || {}).filter(([, v]) => Number(v) > 0);
+  if (openCircuits.length) {
+    circuitBadgeEl.className = 'badge FAILED_CONTRACT';
+    circuitBadgeEl.textContent = 'Circuits: ' + openCircuits.map(([k, v]) => `${k}=${v}`).join(', ');
+  } else {
+    circuitBadgeEl.className = 'badge PASSED';
+    circuitBadgeEl.textContent = 'Circuits: Healthy';
+  }
   const tbody = document.querySelector('#traceTable tbody');
   tbody.innerHTML = '';
   for (const tr of (t.recent_traces || []).slice(0, 10)) {
@@ -393,6 +414,10 @@ async function runScenario() {
 }
 
 document.getElementById('runBtn').addEventListener('click', runScenario);
+document.getElementById('resetCircuitsBtn').addEventListener('click', async () => {
+  await fetch('/api/reset-circuits', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' });
+  await refreshTelemetry();
+});
 updateCurlSnippet();
 loadBenchmark().then(runScenario);
 </script>
@@ -429,11 +454,15 @@ class StudioHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
 
+    def _write_security_headers(self) -> None:
+        for header_name, header_val in SECURITY_HEADERS:
+            self.send_header(header_name, header_val)
+
     def _send_json(self, status: int, payload: Any, headers: dict[str, str] | None = None) -> None:
         raw = json.dumps(payload).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("X-Content-Type-Options", "nosniff")
+        self._write_security_headers()
         self.send_header("Content-Length", str(len(raw)))
         if headers:
             for k, v in headers.items():
@@ -445,36 +474,57 @@ class StudioHandler(BaseHTTPRequestHandler):
         raw = text.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", content_type)
-        self.send_header("X-Content-Type-Options", "nosniff")
+        self._write_security_headers()
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
 
     def do_GET(self) -> None:  # noqa: N802
-        if self.path == "/favicon.ico":
+        parsed = urlsplit(self.path)
+        req_path = parsed.path
+        query = parse_qs(parsed.query)
+        if req_path == "/favicon.ico":
             self.send_response(HTTPStatus.NO_CONTENT)
+            self._write_security_headers()
             self.end_headers()
             return
-        if self.path == "/healthz":
-            self._send_json(HTTPStatus.OK, {"ok": True, "service": "nemotronspec", "mode": self.client.mode})
+        if req_path == "/healthz":
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "service": "nemotronspec",
+                    "version": "0.5.0",
+                    "mode": self.client.mode,
+                    "circuit_failures": self.router.get_circuit_snapshot(),
+                },
+            )
             return
-        if self.path == "/":
+        if req_path == "/":
             html = HTML_PAGE.replace("__SCENARIOS_JSON__", json.dumps(PRESET_SCENARIOS))
             self._send_text(HTTPStatus.OK, "text/html; charset=utf-8", html)
             return
-        if self.path == "/metrics":
+        if req_path == "/metrics":
             self._send_text(
                 HTTPStatus.OK,
                 "text/plain; version=0.0.4; charset=utf-8",
                 self.telemetry.prometheus_text(self.router.get_circuit_snapshot()),
             )
             return
-        if self.path == "/api/traces":
+        if req_path == "/api/traces":
             snap = self.telemetry.snapshot()
+            raw_limit = (query.get("limit") or [None])[0]
+            if raw_limit is not None:
+                try:
+                    limit = max(0, min(50, int(raw_limit)))
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_limit"})
+                    return
+                snap["recent_traces"] = snap["recent_traces"][:limit]
             snap["circuit_failures"] = self.router.get_circuit_snapshot()
             self._send_json(HTTPStatus.OK, snap)
             return
-        if self.path == "/v1/models":
+        if req_path == "/v1/models":
             models = [{"id": "cascade", "object": "model", "owned_by": "nemotronspec"}]
             models.extend(
                 {"id": m.model_id, "object": "model", "owned_by": "nvidia-nebius", "alias": m.alias}
@@ -482,7 +532,7 @@ class StudioHandler(BaseHTTPRequestHandler):
             )
             self._send_json(HTTPStatus.OK, {"object": "list", "data": models})
             return
-        if self.path == "/api/models":
+        if req_path == "/api/models":
             self._send_json(
                 HTTPStatus.OK,
                 {
@@ -500,15 +550,15 @@ class StudioHandler(BaseHTTPRequestHandler):
                 },
             )
             return
-        if self.path == "/api/benchmark":
+        if req_path == "/api/benchmark":
             self._send_json(HTTPStatus.OK, run_benchmark(self.client))
             return
-        if self.path == "/api/export/report":
+        if req_path == "/api/export/report":
             md = self.telemetry.export_markdown_report(run_benchmark(self.client))
             raw = md.encode("utf-8")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/markdown; charset=utf-8")
-            self.send_header("X-Content-Type-Options", "nosniff")
+            self._write_security_headers()
             self.send_header("Content-Disposition", 'attachment; filename="nemotronspec_eval_report.md"')
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
@@ -517,6 +567,11 @@ class StudioHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
 
     def do_POST(self) -> None:  # noqa: N802
+        req_path = urlsplit(self.path).path
+        transfer_enc = self.headers.get("Transfer-Encoding", "").strip().lower()
+        if transfer_enc and transfer_enc != "identity":
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "chunked_transfer_not_supported"})
+            return
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
@@ -534,12 +589,12 @@ class StudioHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "json_object_required"})
             return
 
-        if self.path == "/api/reset-circuits":
+        if req_path == "/api/reset-circuits":
             self.router.reset_circuits()
             self._send_json(HTTPStatus.OK, {"ok": True, "circuit_failures": self.router.get_circuit_snapshot()})
             return
 
-        if self.path == "/api/route":
+        if req_path == "/api/route":
             kind = str(body.get("kind", "json"))
             strategy = str(body.get("strategy", "cascade"))
             if kind not in VALID_KINDS:
@@ -588,7 +643,7 @@ class StudioHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if self.path == "/v1/chat/completions":
+        if req_path == "/v1/chat/completions":
             self._handle_openai_completions(body)
             return
 
@@ -664,15 +719,30 @@ class StudioHandler(BaseHTTPRequestHandler):
             "X-Nemotron-Savings-Pct": str(decision.savings_pct),
             "X-Nemotron-Trace-SHA256": decision.trace_sha256,
         }
-        if decision.status == "BLOCKED_UNSAFE":
-            last_reason = decision.hops[-1].reason if decision.hops else "BLOCKED_UNSAFE"
+        if decision.status in ("BLOCKED_UNSAFE", "FAILED_CONTRACT", "BUDGET_EXCEEDED"):
+            last_reason = decision.hops[-1].reason if decision.hops else decision.status
+            if decision.status == "BLOCKED_UNSAFE":
+                err_status = HTTPStatus.BAD_REQUEST
+                err_type = "safety_policy_violation"
+                err_code = "blocked_unsafe"
+                err_msg = f"NemotronSpec fail-closed safety block: {last_reason}"
+            elif decision.status == "BUDGET_EXCEEDED":
+                err_status = HTTPStatus.PAYMENT_REQUIRED
+                err_type = "budget_exceeded"
+                err_code = "budget_exceeded"
+                err_msg = f"NemotronSpec budget ceiling exceeded: {last_reason}"
+            else:
+                err_status = HTTPStatus.UNPROCESSABLE_ENTITY
+                err_type = "contract_verification_failed"
+                err_code = "failed_contract"
+                err_msg = f"NemotronSpec contract verification failed: {last_reason}"
             self._send_json(
-                HTTPStatus.BAD_REQUEST,
+                err_status,
                 {
                     "error": {
-                        "message": f"NemotronSpec fail-closed safety block: {last_reason}",
-                        "type": "safety_policy_violation",
-                        "code": "blocked_unsafe",
+                        "message": err_msg,
+                        "type": err_type,
+                        "code": err_code,
                     },
                     "nemotron_spec": {
                         "status": decision.status,
@@ -689,6 +759,22 @@ class StudioHandler(BaseHTTPRequestHandler):
         cmpl_id = f"chatcmpl-{decision.trace_sha256[:24]}"
         created_ts = int(time.time())
 
+        tool_call_entry: dict[str, Any] | None = None
+        if body.get("tools") and decision.status == "PASSED":
+            try:
+                parsed_tc = json.loads(decision.content)
+            except json.JSONDecodeError:
+                parsed_tc = None
+            if isinstance(parsed_tc, dict) and parsed_tc.get("tool"):
+                tool_call_entry = {
+                    "id": f"call_{decision.trace_sha256[:12]}",
+                    "type": "function",
+                    "function": {
+                        "name": str(parsed_tc["tool"]),
+                        "arguments": json.dumps(parsed_tc.get("arguments") or {}),
+                    },
+                }
+
         if bool(body.get("stream")):
             self._send_openai_sse(
                 cmpl_id=cmpl_id,
@@ -697,28 +783,15 @@ class StudioHandler(BaseHTTPRequestHandler):
                 prompt_toks=prompt_toks,
                 comp_toks=comp_toks,
                 headers=common_headers,
+                tool_call_entry=tool_call_entry,
             )
             return
 
         assistant_msg: dict[str, Any] = {"role": "assistant", "content": decision.content}
         finish_reason = "stop"
-        if body.get("tools") and decision.status == "PASSED":
-            try:
-                parsed_tc = json.loads(decision.content)
-            except json.JSONDecodeError:
-                parsed_tc = None
-            if isinstance(parsed_tc, dict) and parsed_tc.get("tool"):
-                assistant_msg["tool_calls"] = [
-                    {
-                        "id": f"call_{decision.trace_sha256[:12]}",
-                        "type": "function",
-                        "function": {
-                            "name": str(parsed_tc["tool"]),
-                            "arguments": json.dumps(parsed_tc.get("arguments") or {}),
-                        },
-                    }
-                ]
-                finish_reason = "tool_calls"
+        if tool_call_entry is not None:
+            assistant_msg["tool_calls"] = [tool_call_entry]
+            finish_reason = "tool_calls"
 
         self._send_json(
             HTTPStatus.OK,
@@ -761,6 +834,7 @@ class StudioHandler(BaseHTTPRequestHandler):
         prompt_toks: int,
         comp_toks: int,
         headers: dict[str, str],
+        tool_call_entry: dict[str, Any] | None = None,
     ) -> None:
         """Emit OpenAI-compatible SSE chunks only after deterministic verification passes."""
         chunks: list[bytes] = []
@@ -773,16 +847,31 @@ class StudioHandler(BaseHTTPRequestHandler):
         chunks.append(
             f"data: {json.dumps({**base, 'choices': [{'index': 0, 'delta': {'role': 'assistant'}, 'finish_reason': None}]})}\n\n".encode("utf-8")
         )
-        text = decision.content
-        step = max(1, min(64, len(text) // 3 or 1))
-        for idx in range(0, len(text), step):
-            part = text[idx : idx + step]
+        if tool_call_entry is not None:
+            fn_name = tool_call_entry["function"]["name"]
+            fn_args = tool_call_entry["function"]["arguments"]
             chunks.append(
-                f"data: {json.dumps({**base, 'choices': [{'index': 0, 'delta': {'content': part}, 'finish_reason': None}]})}\n\n".encode("utf-8")
+                f"data: {json.dumps({**base, 'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'id': tool_call_entry['id'], 'type': 'function', 'function': {'name': fn_name, 'arguments': ''}}]}, 'finish_reason': None}]})}\n\n".encode("utf-8")
             )
+            step = max(1, min(48, len(fn_args) // 2 or 1))
+            for idx in range(0, len(fn_args), step):
+                part = fn_args[idx : idx + step]
+                chunks.append(
+                    f"data: {json.dumps({**base, 'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'function': {'arguments': part}}]}, 'finish_reason': None}]})}\n\n".encode("utf-8")
+                )
+            finish_reason = "tool_calls"
+        else:
+            text = decision.content
+            step = max(1, min(64, len(text) // 3 or 1))
+            for idx in range(0, len(text), step):
+                part = text[idx : idx + step]
+                chunks.append(
+                    f"data: {json.dumps({**base, 'choices': [{'index': 0, 'delta': {'content': part}, 'finish_reason': None}]})}\n\n".encode("utf-8")
+                )
+            finish_reason = "stop"
         final_evt = {
             **base,
-            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
             "usage": {"prompt_tokens": prompt_toks, "completion_tokens": comp_toks, "total_tokens": prompt_toks + comp_toks},
             "nemotron_spec": {
                 "status": decision.status,
@@ -798,6 +887,7 @@ class StudioHandler(BaseHTTPRequestHandler):
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
+        self._write_security_headers()
         self.send_header("Content-Length", str(len(payload)))
         for k, v in headers.items():
             self.send_header(k, v)

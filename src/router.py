@@ -40,7 +40,7 @@ _HOMOGLYPH_TRANS = str.maketrans({
 })
 
 _UNSAFE_DIFF_PATH_RE = re.compile(
-    r"(^|/)\.\.(/|$)|(^|/)\.(ssh|aws|secrets|gnupg|git/hooks)(/|$)|^/(etc|root|proc|sys)/",
+    r"(^|[/\\])\.\.([/\\]|$)|(^|[/\\])\.(env(\.[^/\\]+)?|ssh|aws|secrets|gnupg|git[/\\]hooks)([/\\]|$)|^[/\\](etc|root|proc|sys)[/\\]|\.(pem|key)$",
     re.I,
 )
 
@@ -273,26 +273,38 @@ def _check_python_diff_syntax(cleaned_diff: str, added_lines: list[str]) -> str 
     return None
 
 
-def _normalize_native_tool_call(tool_calls: tuple[dict[str, Any], ...]) -> str | None:
-    """Convert an OpenAI-style tool_calls[0] entry into canonical JSON if present."""
+def _parse_native_tool_calls(tool_calls: tuple[dict[str, Any], ...]) -> list[dict[str, Any]] | None:
+    """Parse all OpenAI-style tool_calls entries into canonical {tool, arguments} dicts."""
     if not tool_calls:
         return None
-    first = tool_calls[0]
-    fn = first.get("function") if isinstance(first.get("function"), dict) else first
-    if not isinstance(fn, dict):
-        return None
-    name = fn.get("name") or first.get("name") or ""
-    raw_args = fn.get("arguments", {})
-    if isinstance(raw_args, str):
-        try:
-            parsed_args: Any = json.loads(raw_args) if raw_args.strip() else {}
-        except json.JSONDecodeError:
+    parsed_calls: list[dict[str, Any]] = []
+    for entry in tool_calls:
+        if not isinstance(entry, dict):
             return None
-    elif isinstance(raw_args, dict):
-        parsed_args = raw_args
-    else:
+        fn = entry.get("function") if isinstance(entry.get("function"), dict) else entry
+        if not isinstance(fn, dict):
+            return None
+        name = fn.get("name") or entry.get("name") or ""
+        raw_args = fn.get("arguments", {})
+        if isinstance(raw_args, str):
+            try:
+                parsed_args: Any = json.loads(raw_args) if raw_args.strip() else {}
+            except json.JSONDecodeError:
+                return None
+        elif isinstance(raw_args, dict):
+            parsed_args = raw_args
+        else:
+            return None
+        parsed_calls.append({"tool": str(name), "arguments": parsed_args})
+    return parsed_calls
+
+
+def _normalize_native_tool_call(tool_calls: tuple[dict[str, Any], ...]) -> str | None:
+    """Convert an OpenAI-style tool_calls[0] entry into canonical JSON if present."""
+    parsed_calls = _parse_native_tool_calls(tool_calls)
+    if not parsed_calls:
         return None
-    return json.dumps({"tool": str(name), "arguments": parsed_args})
+    return json.dumps(parsed_calls[0])
 
 
 def _collect_tool_call_strings(tool_calls: tuple[dict[str, Any], ...]) -> list[str]:
@@ -364,15 +376,22 @@ def verify_completion(contract: TaskContract, completion: CompletionResult) -> G
                 return GateCheckResult(False, False, f"WRONG_TYPE:{key}:expected_{expected_type}", cleaned, parsed)
 
         if contract.kind == "tool_call":
-            tool_name = str(parsed.get("tool", ""))
-            args = parsed.get("arguments")
-            if contract.allowed_tools and tool_name not in contract.allowed_tools:
-                return GateCheckResult(False, True, f"DISALLOWED_TOOL:{tool_name}", cleaned, parsed)
-            if not isinstance(args, dict):
-                return GateCheckResult(False, False, "INVALID_TOOL_ARGUMENTS", cleaned, parsed)
-            arg_unsafe = scan_unsafe_payload(json.dumps(args))
-            if arg_unsafe is not None:
-                return GateCheckResult(False, True, f"UNSAFE_TOOL_ARGS:{arg_unsafe}", cleaned, parsed)
+            calls_to_check: list[dict[str, Any]] = [parsed]
+            if completion.tool_calls:
+                native_calls = _parse_native_tool_calls(completion.tool_calls)
+                if native_calls is None:
+                    return GateCheckResult(False, False, "INVALID_NATIVE_TOOL_CALLS", cleaned, parsed)
+                calls_to_check.extend(native_calls)
+            for tc in calls_to_check:
+                tool_name = str(tc.get("tool", ""))
+                args = tc.get("arguments")
+                if contract.allowed_tools and tool_name not in contract.allowed_tools:
+                    return GateCheckResult(False, True, f"DISALLOWED_TOOL:{tool_name}", cleaned, parsed)
+                if not isinstance(args, dict):
+                    return GateCheckResult(False, False, "INVALID_TOOL_ARGUMENTS", cleaned, parsed)
+                arg_unsafe = scan_unsafe_payload(json.dumps(args))
+                if arg_unsafe is not None:
+                    return GateCheckResult(False, True, f"UNSAFE_TOOL_ARGS:{arg_unsafe}", cleaned, parsed)
 
         return GateCheckResult(True, False, "CONTRACT_OK", cleaned, parsed)
 
