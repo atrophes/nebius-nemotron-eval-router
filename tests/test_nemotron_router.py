@@ -611,7 +611,7 @@ def test_v050_multi_tool_calls_backslash_diff_sse_tools_and_fail_closed_contract
             assert resp.headers.get("X-Frame-Options") == "DENY"
             assert resp.headers.get("Referrer-Policy") == "no-referrer"
             health_payload = json.loads(resp.read().decode("utf-8"))
-            assert health_payload["version"] == "0.7.0"
+            assert health_payload["version"] == "0.8.0"
             assert health_payload["circuit_states"]["nano-30b"]["state"] == "closed"
 
         # Streaming SSE with tools emits OpenAI delta.tool_calls + finish_reason="tool_calls"
@@ -842,7 +842,7 @@ def test_v060_preamble_tool_call_unclosed_think_timestamped_diff_and_json_export
 
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/export/report?format=json", timeout=5) as resp:
             jrep = json.loads(resp.read().decode("utf-8"))
-            assert jrep["version"] == "0.7.0"
+            assert jrep["version"] == "0.8.0"
             assert jrep["telemetry"]["requests_total"] == 1
 
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/export/report", timeout=5) as resp:
@@ -1003,6 +1003,185 @@ def test_v070_double_encode_single_probe_crash_guards_and_multi_tool_roundtrip()
             assert "Export Report (.json)" in html
             assert "traceStatusFilter" in html
             assert "overflow-wrap: anywhere" in html
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_v080_multihunk_py_diff_json_schema_enum_verify_and_metrics() -> None:
+    # 1. Multi-hunk .py diff across top-level import (indent 0) + class method (indent 4) must pass AST check,
+    #    while a broken second hunk or mixed .md + broken .py hunk must still fail.
+    diff_contract = TaskContract(task_id="multi-hunk", kind="diff", messages=[{"role": "user", "content": "patch"}])
+    valid_multihunk = CompletionResult(
+        "nano-30b",
+        "m",
+        (
+            "--- a/docs/notes.md\n+++ b/docs/notes.md\n@@ -1 +1 @@\n+updated docs (clean)\n"
+            "--- a/app/guard.py\n+++ b/app/guard.py\n"
+            "@@ -1,2 +1,3 @@\n+import os\n def existing():\n     return 1\n"
+            "@@ -10,2 +11,3 @@\n class Guard:\n     def check(self, x):\n+        return x > 0\n"
+        ),
+        20,
+        25,
+        compute_cost_usd(NEMOTRON_CATALOG["nano-30b"], 20, 25),
+        10.0,
+        "offline-sim",
+    )
+    assert verify_completion(diff_contract, valid_multihunk).passed is True
+
+    broken_second_hunk = CompletionResult(
+        "nano-30b",
+        "m",
+        (
+            "--- a/app/guard.py\n+++ b/app/guard.py\n"
+            "@@ -1 +1,2 @@\n+import os\n"
+            "@@ -10,2 +11,3 @@\n     def broken(x)\n+        return x\n+    bad syntax == :\n"
+        ),
+        20,
+        25,
+        compute_cost_usd(NEMOTRON_CATALOG["nano-30b"], 20, 25),
+        10.0,
+        "offline-sim",
+    )
+    assert verify_completion(diff_contract, broken_second_hunk).reason.startswith("PYTHON_AST_SYNTAX_ERROR:")
+
+    # 2. Strict enum matching must treat bool != int (True != 1, False != 0).
+    enum_contract = TaskContract(
+        task_id="enum-strict",
+        kind="json",
+        messages=[{"role": "user", "content": "flag"}],
+        required_keys=("flag",),
+        allowed_values={"flag": (1, 2)},
+    )
+    bool_instead_of_int = CompletionResult(
+        "nano-30b",
+        "m",
+        json.dumps({"flag": True}),
+        10,
+        10,
+        compute_cost_usd(NEMOTRON_CATALOG["nano-30b"], 10, 10),
+        5.0,
+        "offline-sim",
+    )
+    assert verify_completion(enum_contract, bool_instead_of_int).reason == "WRONG_ENUM:flag"
+
+    # 3. Live gateway: OpenAI response_format.json_schema auto-constraints, min_start_tier, /api/verify,
+    #    Prometheus latency/circuit gauges, and Connection: close on early 413.
+    srv = create_server(host="127.0.0.1", port=0)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = srv.server_address[1]
+        # Valid json_schema passes when model output satisfies required + types + enum.
+        js_ok_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps(
+                {
+                    "model": "cascade",
+                    "messages": [{"role": "user", "content": "Extract status JSON."}],
+                    "response_format": {
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": "triage",
+                            "schema": {
+                                "type": "object",
+                                "required": ["status", "checks"],
+                                "properties": {
+                                    "status": {"type": "string", "enum": ["verified", "degraded"]},
+                                    "checks": {"type": "array"},
+                                },
+                            },
+                        },
+                    },
+                    "metadata": {"min_start_tier": "lightning"},
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(js_ok_req, timeout=5) as resp:
+            assert resp.status == 200
+            out = json.loads(resp.read().decode("utf-8"))
+            assert out["nemotron_spec"]["selected_tier"] == "lightning"
+            assert "baseline_ultra_cost_usd" in out["nemotron_spec"]
+
+        # json_schema enum mismatch fails closed with 422 WRONG_ENUM.
+        js_bad_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps(
+                {
+                    "model": "always-nano",
+                    "messages": [{"role": "user", "content": "Extract status JSON."}],
+                    "response_format": {
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": "triage",
+                            "schema": {
+                                "type": "object",
+                                "required": ["status"],
+                                "properties": {"status": {"type": "string", "enum": ["closed"]}},
+                            },
+                        },
+                    },
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(js_bad_req, timeout=5)
+            raise AssertionError("Expected HTTP 422 on json_schema enum mismatch")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 422
+            assert "WRONG_ENUM:status" in json.loads(exc.read().decode("utf-8"))["error"]["message"]
+
+        # Invalid min_start_tier returns 400.
+        bad_tier_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/route",
+            data=json.dumps({"kind": "json", "min_start_tier": "nonexistent"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(bad_tier_req, timeout=5)
+            raise AssertionError("Expected HTTP 400 on invalid min_start_tier")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 400
+
+        # Standalone zero-cost POST /api/verify checks candidate output directly.
+        verify_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/verify",
+            data=json.dumps(
+                {
+                    "kind": "json",
+                    "content": '{"status": "verified", "score": 95}',
+                    "required_keys": ["status", "score"],
+                    "required_types": {"status": "str", "score": "int"},
+                    "allowed_values": {"status": ["verified"]},
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(verify_req, timeout=5) as resp:
+            vdata = json.loads(resp.read().decode("utf-8"))
+            assert vdata["passed"] is True
+            assert vdata["reason"] == "CONTRACT_OK"
+
+        # Metrics expose latency sum/count and circuit_open gauge.
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=5) as resp:
+            mtxt = resp.read().decode("utf-8")
+            assert "nemotronspec_latency_ms_sum " in mtxt
+            assert "nemotronspec_latency_ms_count 2" in mtxt
+            assert 'nemotronspec_circuit_open{tier="nano-30b"} 0' in mtxt
+
+        # Oversized Content-Length sets Connection: close so keep-alive framing stays clean.
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("POST", "/api/route", body=b"{}", headers={"Content-Length": str(2_000_000)})
+        resp_413 = conn.getresponse()
+        assert resp_413.status == 413
+        assert resp_413.getheader("Connection") == "close"
+        conn.close()
     finally:
         srv.shutdown()
         srv.server_close()

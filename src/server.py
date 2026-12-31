@@ -14,13 +14,21 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from src.benchmark import run_benchmark
-from src.router import TYPE_MAP, NemotronCascadeRouter, RouteDecision, TaskContract
-from src.token_factory import NEMOTRON_CATALOG, TokenFactoryClient
+from src.router import TYPE_MAP, NemotronCascadeRouter, RouteDecision, TaskContract, verify_completion
+from src.token_factory import CASCADE_ORDER, NEMOTRON_CATALOG, CompletionResult, TokenFactoryClient, compute_cost_usd
 
-APP_VERSION = "0.7.0"
+APP_VERSION = "0.8.0"
 MAX_BODY_BYTES = 1_048_576
 VALID_KINDS = {"json", "tool_call", "diff"}
 VALID_STRATEGIES = {"cascade", "always-nano", "always-lightning", "always-super", "always-ultra", "super-vl"}
+JSON_SCHEMA_TYPE_MAP: dict[str, str] = {
+    "string": "str",
+    "integer": "int",
+    "number": "float",
+    "boolean": "bool",
+    "array": "list",
+    "object": "dict",
+}
 SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
     ("X-Content-Type-Options", "nosniff"),
     ("X-Frame-Options", "DENY"),
@@ -43,6 +51,7 @@ class RouterTelemetry:
         self.tier_hops: dict[str, int] = {alias: 0 for alias in NEMOTRON_CATALOG}
         self.total_cost_usd = Decimal("0")
         self.total_saved_usd = Decimal("0")
+        self.total_latency_ms_sum = 0.0
         self.traces: deque[dict[str, Any]] = deque(maxlen=max_traces)
 
     def record(self, decision: RouteDecision) -> None:
@@ -53,6 +62,7 @@ class RouterTelemetry:
             self.status_counts[decision.status] = self.status_counts.get(decision.status, 0) + 1
             self.total_cost_usd += decision.total_cost_usd
             self.total_saved_usd += saved
+            self.total_latency_ms_sum += decision.total_latency_ms
             for hop in decision.hops:
                 self.tier_hops[hop.tier_alias] = self.tier_hops.get(hop.tier_alias, 0) + 1
             self.traces.appendleft(
@@ -79,16 +89,27 @@ class RouterTelemetry:
                 "tier_hops": dict(self.tier_hops),
                 "total_cost_usd": f"{self.total_cost_usd:.8f}",
                 "total_saved_usd": f"{self.total_saved_usd:.8f}",
+                "total_latency_ms_sum": round(self.total_latency_ms_sum, 2),
                 "recent_traces": list(self.traces),
             }
 
-    def prometheus_text(self, circuit_failures: dict[str, int]) -> str:
+    def prometheus_text(
+        self,
+        circuit_failures: dict[str, int],
+        circuit_states: dict[str, dict[str, Any]] | None = None,
+    ) -> str:
         """Render Prometheus exposition metrics."""
         snap = self.snapshot()
         lines = [
             "# HELP nemotronspec_requests_total Total routed requests",
             "# TYPE nemotronspec_requests_total counter",
             f"nemotronspec_requests_total {snap['requests_total']}",
+            "# HELP nemotronspec_latency_ms_sum Cumulative end-to-end routed latency in milliseconds",
+            "# TYPE nemotronspec_latency_ms_sum counter",
+            f"nemotronspec_latency_ms_sum {snap['total_latency_ms_sum']}",
+            "# HELP nemotronspec_latency_ms_count Total latency observations",
+            "# TYPE nemotronspec_latency_ms_count counter",
+            f"nemotronspec_latency_ms_count {snap['requests_total']}",
             "# HELP nemotronspec_status_total Requests partitioned by final verification status",
             "# TYPE nemotronspec_status_total counter",
         ]
@@ -116,6 +137,16 @@ class RouterTelemetry:
         )
         for tier, count in circuit_failures.items():
             lines.append(f'nemotronspec_circuit_failures{{tier="{tier}"}} {count}')
+        if circuit_states:
+            lines.extend(
+                [
+                    "# HELP nemotronspec_circuit_open Whether a tier circuit is currently open (1) or closed/half_open (0)",
+                    "# TYPE nemotronspec_circuit_open gauge",
+                ]
+            )
+            for tier, info in circuit_states.items():
+                is_open = 1 if info.get("state") == "open" else 0
+                lines.append(f'nemotronspec_circuit_open{{tier="{tier}"}} {is_open}')
         return "\n".join(lines) + "\n"
 
     def export_markdown_report(self, bench_report: dict[str, Any]) -> str:
@@ -225,7 +256,8 @@ HTML_PAGE = """<!doctype html>
   th { color: var(--muted); font-weight: 600; }
   label { display: block; font-size: 0.85rem; color: var(--muted); margin-bottom: 4px; }
   select, textarea, button { width: 100%; border-radius: 8px; border: 1px solid var(--border); background: #0f172a; color: var(--fg); padding: 10px; font: inherit; }
-  .controls { display: grid; grid-template-columns: 2fr 1fr auto; gap: 12px; align-items: end; }
+  .controls { display: grid; grid-template-columns: 2fr 1.3fr 1fr auto; gap: 12px; align-items: end; }
+  .controls > div { min-width: 0; }
   button { background: #0284c7; border-color: #0ea5e9; font-weight: 600; cursor: pointer; padding: 10px 18px; width: auto; }
   button:hover { background: #0369a1; }
   .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.78rem; font-weight: 700; }
@@ -234,7 +266,7 @@ HTML_PAGE = """<!doctype html>
   .FAILED_CONTRACT, .BUDGET_EXCEEDED { background: rgba(245,158,11,.18); color: var(--warn); }
   pre { background: #070b16; border: 1px solid var(--border); border-radius: 8px; padding: 12px; overflow-x: auto; font-size: 0.84rem; }
   pre, code, td { overflow-wrap: anywhere; }
-  @media (max-width: 720px) { .controls { grid-template-columns: 1fr; } }
+  @media (max-width: 820px) { .controls { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
@@ -276,7 +308,19 @@ HTML_PAGE = """<!doctype html>
           <option value="always-ultra">always-ultra (baseline max)</option>
         </select>
       </div>
-      <button id="runBtn" type="button">Route &amp; Verify</button>
+      <div>
+        <label for="minStartTier">Min Start Tier</label>
+        <select id="minStartTier">
+          <option value="nano-30b">nano-30b</option>
+          <option value="lightning">lightning</option>
+          <option value="super-120b">super-120b</option>
+          <option value="ultra-550b">ultra-550b</option>
+        </select>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button id="runBtn" type="button">Route &amp; Verify</button>
+        <button id="verifyBtn" type="button" style="background:#1e293b;border-color:#334155">Gate Check</button>
+      </div>
     </div>
     <div style="margin-top:12px">
       <label for="prompt">Task Prompt</label>
@@ -320,12 +364,14 @@ const SCENARIOS = __SCENARIOS_JSON__;
 const presetEl = document.getElementById('preset');
 const promptEl = document.getElementById('prompt');
 const strategyEl = document.getElementById('strategy');
+const minTierEl = document.getElementById('minStartTier');
 const routeOut = document.getElementById('routeOut');
 const liveStatsEl = document.getElementById('liveStats');
 const circuitBadgeEl = document.getElementById('circuitBadge');
 const contractMetaEl = document.getElementById('contractMeta');
 const traceFilterEl = document.getElementById('traceStatusFilter');
 const curlEl = document.getElementById('curlSnippet');
+let lastRoutedContent = '';
 
 function esc(v) {
   return String(v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -343,19 +389,21 @@ presetEl.addEventListener('change', () => {
   updateCurlSnippet();
 });
 strategyEl.addEventListener('change', updateCurlSnippet);
+minTierEl.addEventListener('change', updateCurlSnippet);
 traceFilterEl.addEventListener('change', refreshTelemetry);
 
 function updateCurlSnippet() {
   const sc = SCENARIOS[presetEl.value];
   const keys = (sc.required_keys || []).join(', ') || 'unified-diff';
   const tools = (sc.allowed_tools || []).join(', ') || 'n/a';
-  contractMetaEl.innerHTML = `Contract Gate: <code>${esc(sc.kind)}</code> | Required: <code>${esc(keys)}</code> | Allowed Tools: <code>${esc(tools)}</code>`;
+  contractMetaEl.innerHTML = `Contract Gate: <code>${esc(sc.kind)}</code> | Min Start: <code>${esc(minTierEl.value)}</code> | Required: <code>${esc(keys)}</code> | Allowed Tools: <code>${esc(tools)}</code>`;
   const payload = {
     model: strategyEl.value,
     messages: [{role: 'user', content: promptEl.value}],
     metadata: {
       task_id: presetEl.value,
       kind: sc.kind,
+      min_start_tier: minTierEl.value,
       required_keys: sc.required_keys,
       required_types: sc.required_types,
       allowed_tools: sc.allowed_tools,
@@ -416,6 +464,7 @@ async function runScenario() {
     body: JSON.stringify({
       task_id: presetEl.value,
       kind: sc.kind,
+      min_start_tier: minTierEl.value,
       prompt: promptEl.value,
       required_keys: sc.required_keys,
       required_types: sc.required_types,
@@ -425,6 +474,7 @@ async function runScenario() {
     })
   });
   const d = await res.json();
+  lastRoutedContent = d.content || '';
   const hopsHtml = d.hops.map(h => `<li><code>${esc(h.tier_alias)}</code> (${esc(h.model_id)}): <strong>${h.passed ? 'PASS' : 'REJECT'}</strong> — ${esc(h.reason)} ($${esc(h.cost_usd)}, ${esc(h.latency_ms)} ms)</li>`).join('');
   routeOut.innerHTML = `
     <div><span class="badge ${esc(d.status)}">${esc(d.status)}</span> &nbsp; Final Tier: <strong>${esc(d.selected_tier)}</strong> &nbsp; Cost: <strong>$${esc(d.total_cost_usd)}</strong> &nbsp; Savings vs Ultra: <strong>${esc(d.savings_pct)}%</strong> &nbsp; SHA-256: <code>${esc(d.trace_sha256.slice(0,16))}...</code></div>
@@ -435,7 +485,29 @@ async function runScenario() {
   await refreshTelemetry();
 }
 
+async function runGateVerify() {
+  const sc = SCENARIOS[presetEl.value];
+  const candidate = lastRoutedContent || promptEl.value;
+  const res = await fetch('/api/verify', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      task_id: presetEl.value + '-verify',
+      kind: sc.kind,
+      content: candidate,
+      required_keys: sc.required_keys,
+      required_types: sc.required_types,
+      allowed_tools: sc.allowed_tools
+    })
+  });
+  const v = await res.json();
+  const badge = v.passed ? 'PASSED' : (v.safety_blocked ? 'BLOCKED_UNSAFE' : 'FAILED_CONTRACT');
+  routeOut.innerHTML = `<div><span class="badge ${badge}">${esc(badge)}</span> &nbsp; Zero-Cost Gate: <strong>${esc(v.reason)}</strong></div><pre></pre>`;
+  routeOut.querySelector('pre').textContent = v.cleaned_content || candidate;
+}
+
 document.getElementById('runBtn').addEventListener('click', runScenario);
+document.getElementById('verifyBtn').addEventListener('click', runGateVerify);
 document.getElementById('resetCircuitsBtn').addEventListener('click', async () => {
   await fetch('/api/reset-circuits', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' });
   await refreshTelemetry();
@@ -446,6 +518,102 @@ loadBenchmark().then(runScenario);
 </body>
 </html>
 """
+
+
+def _extract_json_schema_constraints(
+    raw_response_format: dict[str, Any] | None,
+) -> tuple[tuple[str, ...], dict[str, str], dict[str, tuple[Any, ...]]] | None:
+    """Derive required_keys, required_types, and enum allowed_values from OpenAI response_format.json_schema."""
+    if not raw_response_format or raw_response_format.get("type") != "json_schema":
+        return (), {}, {}
+    js_wrap = raw_response_format.get("json_schema")
+    if not isinstance(js_wrap, dict):
+        return None
+    schema = js_wrap.get("schema")
+    if not isinstance(schema, dict):
+        return None
+    raw_req = schema.get("required") or []
+    if not isinstance(raw_req, list):
+        return None
+    raw_props = schema.get("properties") or {}
+    if not isinstance(raw_props, dict):
+        return None
+    req_types: dict[str, str] = {}
+    allowed_values: dict[str, tuple[Any, ...]] = {}
+    for prop_name, prop_spec in raw_props.items():
+        if not isinstance(prop_spec, dict):
+            continue
+        json_type = prop_spec.get("type")
+        if isinstance(json_type, str) and json_type in JSON_SCHEMA_TYPE_MAP:
+            req_types[str(prop_name)] = JSON_SCHEMA_TYPE_MAP[json_type]
+        enum_vals = prop_spec.get("enum")
+        if isinstance(enum_vals, list) and enum_vals:
+            allowed_values[str(prop_name)] = tuple(enum_vals)
+    return tuple(str(k) for k in raw_req), req_types, allowed_values
+
+
+def _parse_contract_overrides(
+    src: dict[str, Any],
+    *,
+    default_req_keys: tuple[str, ...] = (),
+    default_req_types: dict[str, str] | None = None,
+    default_allowed_values: dict[str, tuple[Any, ...]] | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Validate and normalize shared contract constraint fields across gateway endpoints."""
+    raw_budget = src.get("max_budget_usd", "0.02")
+    try:
+        max_budget = Decimal(str(raw_budget))
+    except (InvalidOperation, ValueError):
+        return None, "invalid_max_budget_usd"
+    if not max_budget.is_finite() or max_budget <= Decimal("0"):
+        return None, "max_budget_usd_must_be_positive"
+
+    min_start_tier = str(src.get("min_start_tier", "nano-30b"))
+    if min_start_tier not in CASCADE_ORDER:
+        return None, f"invalid_min_start_tier:{min_start_tier}"
+
+    raw_req_keys = src.get("required_keys")
+    if raw_req_keys is not None and not isinstance(raw_req_keys, list):
+        return None, "required_keys_must_be_list"
+    raw_req_types = src.get("required_types")
+    if raw_req_types is not None and not isinstance(raw_req_types, dict):
+        return None, "required_types_must_be_object"
+    if raw_req_types:
+        bad_type = next((v for v in raw_req_types.values() if v not in TYPE_MAP), None)
+        if bad_type is not None:
+            return None, f"invalid_required_type:{bad_type}"
+
+    raw_allowed_values = src.get("allowed_values")
+    if raw_allowed_values is not None and (
+        not isinstance(raw_allowed_values, dict)
+        or not all(isinstance(v, list) for v in raw_allowed_values.values())
+    ):
+        return None, "allowed_values_must_be_object_of_lists"
+
+    raw_allowed_tools = src.get("allowed_tools")
+    if raw_allowed_tools is not None and not isinstance(raw_allowed_tools, list):
+        return None, "allowed_tools_must_be_list"
+    raw_task_meta = src.get("task_meta")
+    if raw_task_meta is not None and not isinstance(raw_task_meta, dict):
+        return None, "task_meta_must_be_object"
+
+    merged_types = dict(default_req_types or {})
+    if raw_req_types:
+        merged_types.update(raw_req_types)
+    merged_allowed_values = dict(default_allowed_values or {})
+    if raw_allowed_values:
+        merged_allowed_values.update({str(k): tuple(v) for k, v in raw_allowed_values.items()})
+    req_keys = tuple(str(k) for k in raw_req_keys) if raw_req_keys is not None else default_req_keys
+
+    return {
+        "max_budget_usd": max_budget,
+        "min_start_tier": min_start_tier,
+        "required_keys": req_keys,
+        "required_types": merged_types,
+        "allowed_values": merged_allowed_values,
+        "allowed_tools": [str(t) for t in raw_allowed_tools] if raw_allowed_tools is not None else None,
+        "task_meta": dict(raw_task_meta) if raw_task_meta is not None else None,
+    }, None
 
 
 def _resolve_strategy(model_param: str) -> str:
@@ -540,7 +708,10 @@ class StudioHandler(BaseHTTPRequestHandler):
             self._send_text(
                 HTTPStatus.OK,
                 "text/plain; version=0.0.4; charset=utf-8",
-                self.telemetry.prometheus_text(self.router.get_circuit_snapshot()),
+                self.telemetry.prometheus_text(
+                    self.router.get_circuit_snapshot(),
+                    self.router.get_circuit_states(),
+                ),
             )
             return
         if req_path == "/api/traces":
@@ -624,15 +795,18 @@ class StudioHandler(BaseHTTPRequestHandler):
         req_path, _ = target
         transfer_enc = self.headers.get("Transfer-Encoding", "").strip().lower()
         if transfer_enc and transfer_enc != "identity":
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "chunked_transfer_not_supported"})
+            self.close_connection = True
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "chunked_transfer_not_supported"}, headers={"Connection": "close"})
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_content_length"})
+            self.close_connection = True
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_content_length"}, headers={"Connection": "close"})
             return
         if length < 0 or length > MAX_BODY_BYTES:
-            self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "payload_too_large"})
+            self.close_connection = True
+            self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "payload_too_large"}, headers={"Connection": "close"})
             return
         try:
             body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
@@ -648,6 +822,65 @@ class StudioHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"ok": True, "circuit_failures": self.router.get_circuit_snapshot()})
             return
 
+        if req_path == "/api/verify":
+            kind = str(body.get("kind", "json"))
+            if kind not in VALID_KINDS:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"invalid_kind:{kind}"})
+                return
+            parsed_fields, err = _parse_contract_overrides(body)
+            if err or parsed_fields is None:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": err})
+                return
+            raw_tool_calls = body.get("tool_calls")
+            if raw_tool_calls is not None and (
+                not isinstance(raw_tool_calls, list) or not all(isinstance(tc, dict) for tc in raw_tool_calls)
+            ):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "tool_calls_must_be_object_list"})
+                return
+            raw_content = body.get("content", "")
+            if not isinstance(raw_content, str):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "content_must_be_string"})
+                return
+            tier = NEMOTRON_CATALOG["nano-30b"]
+            contract = TaskContract(
+                task_id=str(body.get("task_id", "verify-only")),
+                kind=kind,
+                messages=[{"role": "user", "content": str(body.get("prompt", "verify"))}],
+                required_keys=parsed_fields["required_keys"],
+                required_types=parsed_fields["required_types"],
+                allowed_values=parsed_fields["allowed_values"],
+                allowed_tools=tuple(parsed_fields["allowed_tools"] or ()),
+                max_budget_usd=parsed_fields["max_budget_usd"],
+                min_start_tier=parsed_fields["min_start_tier"],
+            )
+            gate = verify_completion(
+                contract,
+                CompletionResult(
+                    model_alias=tier.alias,
+                    model_id=tier.model_id,
+                    content=raw_content,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    cost_usd=compute_cost_usd(tier, 0, 0),
+                    latency_ms=0.0,
+                    mode="verify-only",
+                    tool_calls=tuple(raw_tool_calls or ()),
+                ),
+            )
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "task_id": contract.task_id,
+                    "passed": gate.passed,
+                    "safety_blocked": gate.safety_blocked,
+                    "reason": gate.reason,
+                    "cleaned_content": gate.cleaned_content,
+                    "parsed_json": gate.parsed_json,
+                    "verified_tool_calls": list(gate.verified_tool_calls),
+                },
+            )
+            return
+
         if req_path == "/api/route":
             kind = str(body.get("kind", "json"))
             strategy = str(body.get("strategy", "cascade"))
@@ -657,35 +890,9 @@ class StudioHandler(BaseHTTPRequestHandler):
             if strategy not in VALID_STRATEGIES:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"invalid_strategy:{strategy}"})
                 return
-            raw_budget = body.get("max_budget_usd", "0.02")
-            try:
-                max_budget = Decimal(str(raw_budget))
-            except (InvalidOperation, ValueError):
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_max_budget_usd"})
-                return
-            if not max_budget.is_finite() or max_budget <= Decimal("0"):
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "max_budget_usd_must_be_positive"})
-                return
-            raw_req_keys = body.get("required_keys")
-            if raw_req_keys is not None and not isinstance(raw_req_keys, list):
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "required_keys_must_be_list"})
-                return
-            raw_req_types = body.get("required_types")
-            if raw_req_types is not None and not isinstance(raw_req_types, dict):
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "required_types_must_be_object"})
-                return
-            if raw_req_types:
-                bad_type = next((v for v in raw_req_types.values() if v not in TYPE_MAP), None)
-                if bad_type is not None:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"invalid_required_type:{bad_type}"})
-                    return
-            raw_allowed_tools = body.get("allowed_tools")
-            if raw_allowed_tools is not None and not isinstance(raw_allowed_tools, list):
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "allowed_tools_must_be_list"})
-                return
-            raw_task_meta = body.get("task_meta")
-            if raw_task_meta is not None and not isinstance(raw_task_meta, dict):
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "task_meta_must_be_object"})
+            parsed_fields, err = _parse_contract_overrides(body)
+            if err or parsed_fields is None:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": err})
                 return
             raw_tools = body.get("tools")
             if raw_tools is not None and (not isinstance(raw_tools, list) or not all(isinstance(t, dict) for t in raw_tools)):
@@ -695,12 +902,14 @@ class StudioHandler(BaseHTTPRequestHandler):
                 task_id=str(body.get("task_id", "custom-task")),
                 kind=kind,
                 messages=[{"role": "user", "content": str(body.get("prompt", ""))}],
-                required_keys=tuple(str(k) for k in (raw_req_keys or ())),
-                required_types=dict(raw_req_types or {}),
-                allowed_tools=tuple(str(t) for t in (raw_allowed_tools or ())),
+                required_keys=parsed_fields["required_keys"],
+                required_types=parsed_fields["required_types"],
+                allowed_values=parsed_fields["allowed_values"],
+                allowed_tools=tuple(parsed_fields["allowed_tools"] or ()),
                 tools=tuple(raw_tools or ()),
-                max_budget_usd=max_budget,
-                task_meta=dict(raw_task_meta or {}),
+                max_budget_usd=parsed_fields["max_budget_usd"],
+                min_start_tier=parsed_fields["min_start_tier"],
+                task_meta=parsed_fields["task_meta"] or {},
             )
             decision = self.router.route(contract, strategy=strategy)
             self.telemetry.record(decision)
@@ -713,6 +922,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                     "selected_tier": decision.selected_tier,
                     "selected_model_id": decision.selected_model_id,
                     "content": decision.content,
+                    "tool_calls": list(decision.tool_calls),
                     "total_cost_usd": f"{decision.total_cost_usd:.8f}",
                     "baseline_ultra_cost_usd": f"{decision.baseline_ultra_cost_usd:.8f}",
                     "savings_pct": decision.savings_pct,
@@ -777,65 +987,56 @@ class StudioHandler(BaseHTTPRequestHandler):
                 return
 
         meta = {**dict(raw_metadata or {}), **header_contract}
+        schema_constraints = _extract_json_schema_constraints(raw_response_format)
+        if schema_constraints is None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": "invalid response_format json_schema", "type": "invalid_request_error"}})
+            return
+        schema_req_keys, schema_req_types, schema_allowed_vals = schema_constraints
+
         inferred_kind = "json"
         if raw_tools:
             inferred_kind = "tool_call"
-        elif (raw_response_format or {}).get("type") == "json_object":
+        elif (raw_response_format or {}).get("type") in ("json_object", "json_schema"):
             inferred_kind = "json"
         kind = str(meta.get("kind", inferred_kind))
         if kind not in VALID_KINDS:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": f"unsupported contract kind: {kind}", "type": "invalid_request_error"}})
             return
 
-        try:
-            max_budget = Decimal(str(meta.get("max_budget_usd", "0.02")))
-        except (InvalidOperation, ValueError):
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": "invalid max_budget_usd", "type": "invalid_request_error"}})
-            return
-        if not max_budget.is_finite() or max_budget <= Decimal("0"):
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": "max_budget_usd must be positive", "type": "invalid_request_error"}})
-            return
-
-        raw_req_keys = meta.get("required_keys")
-        if raw_req_keys is not None and not isinstance(raw_req_keys, list):
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": "required_keys must be an array", "type": "invalid_request_error"}})
-            return
-        raw_req_types = meta.get("required_types")
-        if raw_req_types is not None and not isinstance(raw_req_types, dict):
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": "required_types must be an object", "type": "invalid_request_error"}})
-            return
-        if raw_req_types:
-            bad_type = next((v for v in raw_req_types.values() if v not in TYPE_MAP), None)
-            if bad_type is not None:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": f"invalid required_types entry: {bad_type}", "type": "invalid_request_error"}})
-                return
-        raw_allowed_tools = meta.get("allowed_tools")
-        if raw_allowed_tools is not None and not isinstance(raw_allowed_tools, list):
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": "allowed_tools must be an array", "type": "invalid_request_error"}})
-            return
-        raw_task_meta = meta.get("task_meta")
-        if raw_task_meta is not None and not isinstance(raw_task_meta, dict):
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": "task_meta must be an object", "type": "invalid_request_error"}})
+        parsed_fields, err = _parse_contract_overrides(
+            meta,
+            default_req_keys=schema_req_keys,
+            default_req_types=schema_req_types,
+            default_allowed_values=schema_allowed_vals,
+        )
+        if err or parsed_fields is None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": err or "invalid_contract", "type": "invalid_request_error"}})
             return
 
         tool_names = [
             (t.get("function") or {}).get("name") if isinstance(t.get("function"), dict) else t.get("name")
             for t in (raw_tools or [])
         ]
-        allowed_tools = tuple(str(x) for x in (raw_allowed_tools or [name for name in tool_names if name]))
-        task_meta = dict(raw_task_meta or {"kind": kind})
+        allowed_tools = tuple(
+            parsed_fields["allowed_tools"]
+            if parsed_fields["allowed_tools"] is not None
+            else [str(name) for name in tool_names if name]
+        )
+        task_meta = dict(parsed_fields["task_meta"] or {"kind": kind})
         task_meta.setdefault("kind", kind)
 
         contract = TaskContract(
             task_id=str(meta.get("task_id", f"oai-{int(time.time() * 1000)}")),
             kind=kind,
             messages=messages,
-            required_keys=tuple(str(k) for k in (raw_req_keys or ())),
-            required_types=dict(raw_req_types or {}),
+            required_keys=parsed_fields["required_keys"],
+            required_types=parsed_fields["required_types"],
+            allowed_values=parsed_fields["allowed_values"],
             allowed_tools=allowed_tools,
             tools=tuple(raw_tools or ()),
             response_format=raw_response_format,
-            max_budget_usd=max_budget,
+            max_budget_usd=parsed_fields["max_budget_usd"],
+            min_start_tier=parsed_fields["min_start_tier"],
             task_meta=task_meta,
         )
         strategy = _resolve_strategy(str(body.get("model", "cascade")))
@@ -953,6 +1154,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                     "strategy": decision.strategy,
                     "selected_tier": decision.selected_tier,
                     "total_cost_usd": f"{decision.total_cost_usd:.8f}",
+                    "baseline_ultra_cost_usd": f"{decision.baseline_ultra_cost_usd:.8f}",
                     "savings_pct": decision.savings_pct,
                     "trace_sha256": decision.trace_sha256,
                     "hops": [h.__dict__ for h in decision.hops],
@@ -1051,9 +1253,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="NemotronSpec local studio")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8788)
+    parser.add_argument("--live", action="store_true", help="Use NEBIUS_API_KEY against live Nebius Token Factory when set")
     args = parser.parse_args()
-    srv = create_server(host=args.host, port=args.port)
-    print(f"NemotronSpec listening on http://{args.host}:{args.port} (mode={srv.RequestHandlerClass.client.mode})")
+    client = TokenFactoryClient(force_offline=not args.live)
+    srv = create_server(host=args.host, port=args.port, client=client)
+    print(f"NemotronSpec v{APP_VERSION} listening on http://{args.host}:{args.port} (mode={srv.RequestHandlerClass.client.mode})")
     srv.serve_forever()
 
 

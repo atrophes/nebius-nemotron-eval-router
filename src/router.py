@@ -127,6 +127,7 @@ class TaskContract:
     messages: list[dict[str, Any]]
     required_keys: tuple[str, ...] = ()
     required_types: dict[str, str] = field(default_factory=dict)
+    allowed_values: dict[str, tuple[Any, ...]] = field(default_factory=dict)
     allowed_tools: tuple[str, ...] = ()
     tools: tuple[dict[str, Any], ...] = ()
     response_format: dict[str, Any] | None = None
@@ -265,38 +266,59 @@ def _balanced_brackets(text: str) -> bool:
 
 def _extract_diff_target_path(header_line: str) -> str:
     """Extract normalized path from a unified diff `--- `/`+++ ` line, stripping timestamps."""
-    raw = header_line[4:].strip().split("\t", 1)[0].strip().strip('"')
+    raw = header_line[4:].strip().split("\t", 1)[0].strip().strip('"').replace("\x00", "")
     if raw.startswith(("a/", "b/", "a\\", "b\\")):
         raw = raw[2:]
     return raw
 
 
-def _check_python_diff_syntax(cleaned_diff: str, added_lines: list[str]) -> str | None:
-    """Validate Python syntax of added lines on .py unified diffs without false-failing partial blocks."""
-    is_python_target = any(
-        line.startswith("+++ ") and _extract_diff_target_path(line).endswith(".py")
-        for line in cleaned_diff.splitlines()
-    )
-    if not is_python_target:
-        return None
-    snippet = textwrap.dedent("\n".join(added_lines)).strip("\n")
-    if not snippet:
-        return None
-    first_tok = snippet.lstrip().split(None, 1)[0] if snippet.strip() else ""
-    if first_tok.startswith(("elif", "else:", "except", "finally:")):
-        return None
-    # Wrap inside a synthetic function so valid isolated `return` / `yield` hunks parse cleanly.
-    indented = "\n".join(f"    {line}" if line.strip() else "" for line in snippet.splitlines())
-    probe = f"def _nemotron_diff_probe():\n{indented}\n"
-    try:
-        ast.parse(probe)
-    except IndentationError:
-        # Partial control-flow header like `+if x > 0:` whose body lives in context lines.
-        if snippet.rstrip().endswith(":"):
-            return None
-        return "PYTHON_AST_SYNTAX_ERROR:indentation"
-    except SyntaxError as exc:
-        return f"PYTHON_AST_SYNTAX_ERROR:{exc.msg}"
+def _iter_python_diff_hunks(cleaned_diff: str) -> list[list[str]]:
+    """Collect added-line lists per `@@ ... @@` hunk belonging to `.py` target files."""
+    hunks: list[list[str]] = []
+    current_is_py = False
+    current_hunk: list[str] | None = None
+    for line in cleaned_diff.splitlines():
+        if line.startswith("--- "):
+            if current_hunk:
+                hunks.append(current_hunk)
+            current_hunk = None
+        elif line.startswith("+++ "):
+            if current_hunk:
+                hunks.append(current_hunk)
+            current_hunk = None
+            current_is_py = _extract_diff_target_path(line).endswith(".py")
+        elif HUNK_HEADER_RE.match(line):
+            if current_hunk:
+                hunks.append(current_hunk)
+            current_hunk = [] if current_is_py else None
+        elif current_hunk is not None and line.startswith("+") and not line.startswith("+++"):
+            current_hunk.append(line[1:])
+    if current_hunk:
+        hunks.append(current_hunk)
+    return hunks
+
+
+def _check_python_diff_syntax(cleaned_diff: str) -> str | None:
+    """Validate Python syntax independently per `.py` hunk so multi-hunk diffs never false-fail."""
+    for hunk_lines in _iter_python_diff_hunks(cleaned_diff):
+        snippet = textwrap.dedent("\n".join(hunk_lines)).strip("\n")
+        if not snippet:
+            continue
+        first_tok = snippet.lstrip().split(None, 1)[0] if snippet.strip() else ""
+        if first_tok.startswith(("elif", "else:", "except", "finally:")):
+            continue
+        # Wrap inside a synthetic function so valid isolated `return` / `yield` hunks parse cleanly.
+        indented = "\n".join(f"    {line}" if line.strip() else "" for line in snippet.splitlines())
+        probe = f"def _nemotron_diff_probe():\n{indented}\n"
+        try:
+            ast.parse(probe)
+        except IndentationError as exc:
+            # Partial control-flow header like `+if x > 0:` whose body lives in context lines.
+            if "expected an indented block" in (exc.msg or "") and snippet.rstrip().endswith(":"):
+                continue
+            return "PYTHON_AST_SYNTAX_ERROR:indentation"
+        except SyntaxError as exc:
+            return f"PYTHON_AST_SYNTAX_ERROR:{exc.msg}"
     return None
 
 
@@ -415,6 +437,19 @@ def verify_completion(contract: TaskContract, completion: CompletionResult) -> G
             if (expected_type in ("int", "float") and isinstance(val, bool)) or not isinstance(val, py_types):
                 return GateCheckResult(False, False, f"WRONG_TYPE:{key}:expected_{expected_type}", cleaned, parsed)
 
+        for key, allowed in contract.allowed_values.items():
+            if key not in parsed or not allowed:
+                continue
+            val = parsed[key]
+            # Compare bools strictly so True != 1 and False != 0 in enum constraints.
+            matched = any(
+                (type(val) is bool and type(opt) is bool and val is opt)
+                or (type(val) is not bool and type(opt) is not bool and val == opt)
+                for opt in allowed
+            )
+            if not matched:
+                return GateCheckResult(False, False, f"WRONG_ENUM:{key}", cleaned, parsed)
+
         if contract.kind == "tool_call":
             calls_to_check: list[dict[str, Any]] = [parsed]
             verified_tcs: tuple[dict[str, Any], ...] = ()
@@ -460,7 +495,7 @@ def verify_completion(contract: TaskContract, completion: CompletionResult) -> G
             return GateCheckResult(False, False, "EMPTY_DIFF_HUNKS", cleaned)
         if not _balanced_brackets("\n".join(added_lines)):
             return GateCheckResult(False, False, "UNBALANCED_BRACKETS_IN_PATCH", cleaned)
-        py_err = _check_python_diff_syntax(cleaned, added_lines)
+        py_err = _check_python_diff_syntax(cleaned)
         if py_err is not None:
             return GateCheckResult(False, False, py_err, cleaned)
         return GateCheckResult(True, False, "DIFF_CONTRACT_OK", cleaned)
