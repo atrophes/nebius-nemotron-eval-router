@@ -157,22 +157,30 @@ class RouterTelemetry:
         lines = [
             "# NemotronSpec Evaluation & Audit Report",
             "",
-            f"- **Runtime Mode:** `{bench_report.get('mode', 'offline-sim')}`",
+            f"- **Benchmark Mode:** `{bench_report['mode']}`",
             f"- **Benchmark Tasks:** `{bench_report.get('task_count', 0)}`",
-            f"- **Cascade vs. Always-Ultra Cost Savings:** `{bench_report.get('cascade_vs_ultra_cost_savings_pct', 0.0)}%`",
+            f"- **Cascade vs. Always-Ultra Cost Savings (original order):** `{bench_report['cascade_vs_ultra_cost_savings_pct']}%`",
             f"- **Live Gateway Requests:** `{snap['requests_total']}` (Passed: `{snap['status_counts'].get('PASSED', 0)}`, Blocked Unsafe: `{snap['status_counts'].get('BLOCKED_UNSAFE', 0)}`)",
             f"- **Cumulative Gateway Spend / Saved:** `${snap['total_cost_usd']}` / `${snap['total_saved_usd']}`",
             "",
-            "## 12-Task Strategy Comparison",
+            "## 12-Task Strategy Comparison (original order)",
             "",
-            "| Strategy | Pass Rate | Unsafe Blocked | Total Cost (USD) | Avg Hops | p95 Latency (ms) |",
+            "| Strategy | Contract Pass Rate | Unsafe Hops | Total Cost (USD) | Avg Hops | p95 Latency (ms) |",
             "| --- | ---: | ---: | ---: | ---: | ---: |",
         ]
         for name, row in (bench_report.get("strategies") or {}).items():
             lines.append(
                 f"| `{name}` | {row['pass_rate_pct']}% ({row['passed']}/{bench_report['task_count']}) | "
-                f"{row['blocked_unsafe']} | ${row['total_cost_usd']:.6f} | {row['avg_hops']} | {row['p95_latency_ms']} |"
+                f"{row['unsafe_hops']} | ${row['total_cost_usd']:.8f} | {row['avg_hops']} | {row['p95_latency_ms']} |"
             )
+        policy = bench_report["policy"]
+        lines.extend([
+            "", f"## Worst observed bounds across {bench_report['rotation_count']} cyclic orders", "",
+            f"Cost/pass frontier: {', '.join(policy['cost_pass_frontier'])}. Recommended: `{policy['recommended']}`.", "",
+            "| Strategy | Min Passes | Max Cost (USD) | Max p95 (ms) |", "| --- | ---: | ---: | ---: |",
+        ])
+        for name, row in policy["bounds"].items():
+            lines.append(f"| `{name}` | {row['min_passed']} | ${row['max_cost_usd']} | {row['max_p95_ms']} |")
         lines.extend(["", "## Recent Gateway Audit Traces", ""])
         if not snap["recent_traces"]:
             lines.append("_No live gateway requests recorded yet._")
@@ -279,13 +287,14 @@ HTML_PAGE = """<!doctype html>
   <div class="grid" id="kpis"></div>
 
   <div class="card">
-    <h2 style="margin-top:0;font-size:1.1rem">12-Task Coding &amp; Tool-Call Benchmark</h2>
+    <h2 style="margin-top:0;font-size:1.1rem">12-Task Offline Benchmark (original order)</h2>
     <div style="overflow-x:auto">
       <table id="benchTable">
-        <thead><tr><th>Strategy</th><th>Pass Rate</th><th>Unsafe Blocked</th><th>Total Cost (USD)</th><th>Avg Hops</th><th>p95 Latency</th></tr></thead>
+        <thead><tr><th>Strategy</th><th>Contract Pass Rate</th><th>Unsafe Hops</th><th>Total Cost (USD)</th><th>Avg Hops</th><th>p95 Latency</th></tr></thead>
         <tbody></tbody>
       </table>
     </div>
+    <p id="rotationSummary" class="sub"></p>
   </div>
 
   <div class="card">
@@ -445,18 +454,22 @@ async function loadBenchmark() {
   const c = data.strategies.cascade;
   const n = data.strategies['always-nano'];
   document.getElementById('kpis').innerHTML = `
-    <div class="card"><div>Cascade Accuracy</div><div class="kpi">${esc(c.pass_rate_pct)}% (${esc(c.passed)}/${esc(data.task_count)})</div></div>
-    <div class="card"><div>Cost Savings vs Ultra</div><div class="kpi">${esc(data.cascade_vs_ultra_cost_savings_pct)}%</div></div>
-    <div class="card"><div>Always-Nano Accuracy</div><div class="kpi">${esc(n.pass_rate_pct)}%</div></div>
-    <div class="card"><div>Runtime Mode</div><div class="kpi" style="font-size:1.1rem">${esc(data.mode)}</div></div>
+    <div class="card"><div>Cascade Contract Pass</div><div class="kpi">${esc(c.pass_rate_pct)}% (${esc(c.passed)}/${esc(data.task_count)})</div></div>
+    <div class="card"><div>Simulated Savings vs Ultra</div><div class="kpi">${esc(data.cascade_vs_ultra_cost_savings_pct)}%</div></div>
+    <div class="card"><div>Nano Contract Pass</div><div class="kpi">${esc(n.pass_rate_pct)}%</div></div>
+    <div class="card"><div>Gateway Mode</div><div class="kpi" style="font-size:1.1rem">${esc(data.gateway_mode)}</div></div>
   `;
+  const savings = data.cascade_rotations.map(row => row.savings_vs_ultra_pct);
+  document.getElementById('rotationSummary').textContent =
+    `${data.rotation_count} cyclic orders: ${Math.min(...savings)}% to ${Math.max(...savings)}% cascade savings vs Ultra. Cost/pass frontier: ${data.policy.cost_pass_frontier.join(', ')}.`;
   const tbody = document.querySelector('#benchTable tbody');
   tbody.innerHTML = '';
   for (const [name, row] of Object.entries(data.strategies)) {
     const tr = document.createElement('tr');
-    tr.innerHTML = `<td><strong>${esc(name)}</strong></td><td>${esc(row.pass_rate_pct)}% (${esc(row.passed)}/${esc(data.task_count)})</td><td>${esc(row.blocked_unsafe)}</td><td>$${esc(row.total_cost_usd.toFixed(6))}</td><td>${esc(row.avg_hops)}</td><td>${esc(row.p95_latency_ms)} ms</td>`;
+    tr.innerHTML = `<td><strong>${esc(name)}</strong></td><td>${esc(row.pass_rate_pct)}% (${esc(row.passed)}/${esc(data.task_count)})</td><td>${esc(row.unsafe_hops)}</td><td>$${esc(row.total_cost_usd.toFixed(8))}</td><td>${esc(row.avg_hops)}</td><td>${esc(row.p95_latency_ms)} ms</td>`;
     tbody.appendChild(tr);
   }
+  return data.gateway_mode;
 }
 
 async function runScenario() {
@@ -516,7 +529,7 @@ document.getElementById('resetCircuitsBtn').addEventListener('click', async () =
   await refreshTelemetry();
 });
 updateCurlSnippet();
-loadBenchmark().then(runScenario);
+loadBenchmark().then(mode => mode === 'offline-sim' ? runScenario() : refreshTelemetry());
 </script>
 </body>
 </html>
@@ -660,6 +673,7 @@ class StudioHandler(BaseHTTPRequestHandler):
     client: TokenFactoryClient = TokenFactoryClient(force_offline=True)
     router: NemotronCascadeRouter = NemotronCascadeRouter(client)
     telemetry: RouterTelemetry = RouterTelemetry()
+    benchmark: dict[str, Any]
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
@@ -804,11 +818,11 @@ class StudioHandler(BaseHTTPRequestHandler):
             )
             return
         if req_path == "/api/benchmark":
-            self._send_json(HTTPStatus.OK, run_benchmark(self.client), head_only=head_only)
+            self._send_json(HTTPStatus.OK, {**self.benchmark, "gateway_mode": self.client.mode}, head_only=head_only)
             return
         if req_path == "/api/export/report":
             fmt = ((query.get("format") or ["md"])[0]).strip().lower()
-            bench = run_benchmark(self.client)
+            bench = self.benchmark
             if fmt == "json":
                 self._send_json(
                     HTTPStatus.OK,
@@ -1314,6 +1328,8 @@ def create_server(host: str = "127.0.0.1", port: int = 8788, client: TokenFactor
             "client": tf_client,
             "router": NemotronCascadeRouter(tf_client),
             "telemetry": RouterTelemetry(),
+            # GET/HEAD requests must never spend live credits or change gateway circuits.
+            "benchmark": run_benchmark(),
         },
     )
     return ThreadingHTTPServer((host, port), handler_cls)

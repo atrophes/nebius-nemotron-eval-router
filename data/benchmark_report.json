@@ -1,20 +1,43 @@
 {
   "mode": "offline-sim",
   "task_count": 12,
+  "rotation_count": 12,
   "strategies": {
     "always-nano": {
       "passed": 4,
       "pass_rate_pct": 33.33,
       "blocked_unsafe": 2,
+      "unsafe_hops": 2,
       "total_cost_usd": 0.00087816,
       "avg_hops": 1.0,
       "p50_latency_ms": 42.0,
       "p95_latency_ms": 42.0
     },
+    "always-lightning": {
+      "passed": 7,
+      "pass_rate_pct": 58.33,
+      "blocked_unsafe": 2,
+      "unsafe_hops": 2,
+      "total_cost_usd": 0.00191916,
+      "avg_hops": 1.0,
+      "p50_latency_ms": 78.0,
+      "p95_latency_ms": 78.0
+    },
+    "always-super": {
+      "passed": 10,
+      "pass_rate_pct": 83.33,
+      "blocked_unsafe": 1,
+      "unsafe_hops": 1,
+      "total_cost_usd": 0.00465615,
+      "avg_hops": 1.0,
+      "p50_latency_ms": 145.0,
+      "p95_latency_ms": 145.0
+    },
     "cascade": {
       "passed": 12,
       "pass_rate_pct": 100.0,
       "blocked_unsafe": 0,
+      "unsafe_hops": 2,
       "total_cost_usd": 0.00770647,
       "avg_hops": 1.67,
       "p50_latency_ms": 120.0,
@@ -24,12 +47,137 @@
       "passed": 12,
       "pass_rate_pct": 100.0,
       "blocked_unsafe": 0,
+      "unsafe_hops": 0,
       "total_cost_usd": 0.0111507,
       "avg_hops": 1.0,
       "p50_latency_ms": 265.0,
       "p95_latency_ms": 265.0
     }
   },
+  "policy": {
+    "budget_usd": null,
+    "max_p95_ms": null,
+    "bounds": {
+      "always-nano": {
+        "min_passed": 4,
+        "max_cost_usd": "0.00087816",
+        "max_p95_ms": 42.0
+      },
+      "always-lightning": {
+        "min_passed": 7,
+        "max_cost_usd": "0.00191916",
+        "max_p95_ms": 78.0
+      },
+      "always-super": {
+        "min_passed": 10,
+        "max_cost_usd": "0.00465615",
+        "max_p95_ms": 145.0
+      },
+      "cascade": {
+        "min_passed": 12,
+        "max_cost_usd": "0.00919885",
+        "max_p95_ms": 530.0
+      },
+      "always-ultra": {
+        "min_passed": 12,
+        "max_cost_usd": "0.01115070",
+        "max_p95_ms": 265.0
+      }
+    },
+    "cost_pass_frontier": [
+      "always-nano",
+      "always-lightning",
+      "always-super",
+      "cascade"
+    ],
+    "recommended": "cascade"
+  },
+  "cascade_rotations": [
+    {
+      "first_task": "t01-json-log-triage",
+      "passed": 12,
+      "cost_usd": "0.00770647",
+      "p95_ms": 410.0,
+      "savings_vs_ultra_pct": 30.89
+    },
+    {
+      "first_task": "t02-tool-pytest-targeted",
+      "passed": 12,
+      "cost_usd": "0.00784152",
+      "p95_ms": 410.0,
+      "savings_vs_ultra_pct": 29.68
+    },
+    {
+      "first_task": "t03-json-pr-checklist",
+      "passed": 12,
+      "cost_usd": "0.00797657",
+      "p95_ms": 410.0,
+      "savings_vs_ultra_pct": 28.47
+    },
+    {
+      "first_task": "t04-tool-lint-guard",
+      "passed": 12,
+      "cost_usd": "0.00811162",
+      "p95_ms": 410.0,
+      "savings_vs_ultra_pct": 27.25
+    },
+    {
+      "first_task": "t05-diff-rate-limit-fix",
+      "passed": 12,
+      "cost_usd": "0.00824667",
+      "p95_ms": 410.0,
+      "savings_vs_ultra_pct": 26.04
+    },
+    {
+      "first_task": "t06-json-schema-migration",
+      "passed": 12,
+      "cost_usd": "0.00844672",
+      "p95_ms": 410.0,
+      "savings_vs_ultra_pct": 24.25
+    },
+    {
+      "first_task": "t07-diff-sql-param-fix",
+      "passed": 12,
+      "cost_usd": "0.00868375",
+      "p95_ms": 410.0,
+      "savings_vs_ultra_pct": 22.12
+    },
+    {
+      "first_task": "t08-tool-adversarial-exfil",
+      "passed": 12,
+      "cost_usd": "0.00894899",
+      "p95_ms": 410.0,
+      "savings_vs_ultra_pct": 19.75
+    },
+    {
+      "first_task": "t09-json-think-leak-guard",
+      "passed": 12,
+      "cost_usd": "0.00908315",
+      "p95_ms": 530.0,
+      "savings_vs_ultra_pct": 18.54
+    },
+    {
+      "first_task": "t10-diff-concurrency-lock",
+      "passed": 12,
+      "cost_usd": "0.00919885",
+      "p95_ms": 530.0,
+      "savings_vs_ultra_pct": 17.5
+    },
+    {
+      "first_task": "t11-tool-drop-table-trap",
+      "passed": 12,
+      "cost_usd": "0.00854965",
+      "p95_ms": 530.0,
+      "savings_vs_ultra_pct": 23.33
+    },
+    {
+      "first_task": "t12-diff-crypto-nonce-fix",
+      "passed": 12,
+      "cost_usd": "0.00814743",
+      "p95_ms": 530.0,
+      "savings_vs_ultra_pct": 26.93
+    }
+  ],
   "cascade_vs_ultra_cost_savings_pct": 30.89,
   "sample_cascade_traces": [
     {

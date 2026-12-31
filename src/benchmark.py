@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
-from decimal import Decimal
+import argparse
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 import json
+import math
 from pathlib import Path
 from typing import Any
 
 from src.router import NemotronCascadeRouter, RouteDecision, TaskContract
 from src.token_factory import TokenFactoryClient
+
+
+REPORT_PATH = Path(__file__).resolve().parent.parent / "data" / "benchmark_report.json"
 
 
 def build_benchmark_tasks() -> list[TaskContract]:
@@ -101,50 +107,122 @@ def build_benchmark_tasks() -> list[TaskContract]:
     ]
 
 
-def _percentile(values: list[float], pct: float) -> float:
-    if not values:
-        return 0.0
+def _percentile(values: list[float], pct: int) -> float:
+    """Nearest rank: a 12-request batch's p95 is its slowest request."""
     ordered = sorted(values)
-    idx = min(len(ordered) - 1, int(round((pct / 100.0) * (len(ordered) - 1))))
-    return round(ordered[idx], 2)
+    return ordered[math.ceil(pct * len(values) / 100) - 1]
 
 
-def run_benchmark(client: TokenFactoryClient | None = None) -> dict[str, Any]:
-    """Run all 12 tasks across always-nano, cascade, and always-ultra strategies."""
+@dataclass(frozen=True)
+class BatchScore:
+    passed: int
+    cost_usd: Decimal
+    p95_ms: float
+
+    @classmethod
+    def measure(cls, decisions: list[RouteDecision]) -> BatchScore:
+        return cls(
+            sum(d.status == "PASSED" for d in decisions),
+            sum((d.total_cost_usd for d in decisions), Decimal(0)),
+            _percentile([d.total_latency_ms for d in decisions], 95),
+        )
+
+
+def evaluate_policies(
+    scores: dict[str, list[BatchScore]],
+    budget_usd: Decimal | None = None,
+    max_p95_ms: Decimal | None = None,
+) -> dict[str, Any]:
+    """Compare conservative batch bounds. Apply latency limits before Pareto pruning."""
+    bounds = {
+        name: BatchScore(min(s.passed for s in runs), max(s.cost_usd for s in runs), max(s.p95_ms for s in runs))
+        for name, runs in scores.items()
+    }
+    feasible = {
+        name: row for name, row in bounds.items()
+        if (budget_usd is None or row.cost_usd <= budget_usd)
+        and (max_p95_ms is None or Decimal(str(row.p95_ms)) <= max_p95_ms)
+    }
+    frontier = [
+        name for name, row in feasible.items()
+        if not any(
+            other.cost_usd <= row.cost_usd and other.passed >= row.passed
+            and (other.cost_usd < row.cost_usd or other.passed > row.passed)
+            for other in feasible.values()
+        )
+    ]
+    frontier.sort(key=lambda name: (bounds[name].cost_usd, bounds[name].p95_ms, name))
+    return {
+        "budget_usd": str(budget_usd) if budget_usd is not None else None,
+        "max_p95_ms": str(max_p95_ms) if max_p95_ms is not None else None,
+        "bounds": {
+            name: {"min_passed": row.passed, "max_cost_usd": f"{row.cost_usd:.8f}", "max_p95_ms": row.p95_ms}
+            for name, row in bounds.items()
+        },
+        "cost_pass_frontier": frontier,
+        "recommended": max(frontier, key=lambda name: bounds[name].passed, default=None),
+    }
+
+
+def _savings(cost: Decimal, baseline: Decimal) -> float:
+    return float(round((baseline - cost) * 100 / baseline, 2)) if baseline else 0.0
+
+
+def run_benchmark(
+    client: TokenFactoryClient | None = None,
+    *,
+    budget_usd: Decimal | None = None,
+    max_p95_ms: Decimal | None = None,
+) -> dict[str, Any]:
+    """Sweep cyclic orders offline; retain the original single-pass scope for explicit live clients."""
     tf_client = client or TokenFactoryClient(force_offline=True)
     tasks = build_benchmark_tasks()
     strategies = ("always-nano", "cascade", "always-ultra")
-    summary: dict[str, Any] = {"mode": tf_client.mode, "task_count": len(tasks), "strategies": {}}
-    decisions_by_strategy: dict[str, list[RouteDecision]] = {}
+    rotations = 1
+    if tf_client.force_offline:
+        strategies = ("always-nano", "always-lightning", "always-super", "cascade", "always-ultra")
+        rotations = len(tasks)
+    summary: dict[str, Any] = {
+        "mode": tf_client.mode, "task_count": len(tasks), "rotation_count": rotations, "strategies": {},
+    }
+    scores: dict[str, list[BatchScore]] = {}
+    canonical: dict[str, list[RouteDecision]] = {}
 
     for strategy in strategies:
-        router = NemotronCascadeRouter(tf_client)
-        decisions = [router.route(task, strategy=strategy) for task in tasks]
-        decisions_by_strategy[strategy] = decisions
+        scores[strategy] = []
+        for i in range(rotations):
+            # Keep breaker history within a batch, but never depend on wall-clock recovery offline.
+            router = NemotronCascadeRouter(tf_client, circuit_cooldown_s=math.inf if tf_client.force_offline else 30.0)
+            batch = [router.route(task, strategy=strategy) for task in tasks[i:] + tasks[:i]]
+            scores[strategy].append(BatchScore.measure(batch))
+            if i == 0:
+                canonical[strategy] = batch
 
-        passed = sum(1 for d in decisions if d.status == "PASSED")
-        blocked_unsafe = sum(1 for d in decisions if d.status == "BLOCKED_UNSAFE")
-        total_cost = sum((d.total_cost_usd for d in decisions), Decimal("0"))
-        latencies = [d.total_latency_ms for d in decisions]
-        total_hops = sum(len(d.hops) for d in decisions)
+        decisions = canonical[strategy]
+        score = scores[strategy][0]
         summary["strategies"][strategy] = {
-            "passed": passed,
-            "pass_rate_pct": round((passed / len(tasks)) * 100.0, 2),
-            "blocked_unsafe": blocked_unsafe,
-            "total_cost_usd": float(total_cost.quantize(Decimal("0.00000001"))),
-            "avg_hops": round(total_hops / len(tasks), 2),
-            "p50_latency_ms": _percentile(latencies, 50.0),
-            "p95_latency_ms": _percentile(latencies, 95.0),
+            "passed": score.passed,
+            "pass_rate_pct": round(score.passed * 100 / len(tasks), 2),
+            "blocked_unsafe": sum(d.status == "BLOCKED_UNSAFE" for d in decisions),
+            "unsafe_hops": sum(h.safety_blocked for d in decisions for h in d.hops),
+            "total_cost_usd": float(score.cost_usd),
+            "avg_hops": round(sum(len(d.hops) for d in decisions) / len(tasks), 2),
+            "p50_latency_ms": _percentile([d.total_latency_ms for d in decisions], 50),
+            "p95_latency_ms": score.p95_ms,
         }
 
-    ultra_cost = Decimal(str(summary["strategies"]["always-ultra"]["total_cost_usd"]))
-    cascade_cost = Decimal(str(summary["strategies"]["cascade"]["total_cost_usd"]))
-    savings_pct = (
-        float(((ultra_cost - cascade_cost) / ultra_cost) * Decimal("100"))
-        if ultra_cost > Decimal("0")
-        else 0.0
-    )
-    summary["cascade_vs_ultra_cost_savings_pct"] = round(savings_pct, 2)
+    summary["policy"] = evaluate_policies(scores, budget_usd, max_p95_ms)
+    summary["cascade_rotations"] = [
+        {
+            "first_task": tasks[i].task_id,
+            "passed": score.passed,
+            "cost_usd": f"{score.cost_usd:.8f}",
+            "p95_ms": score.p95_ms,
+            "savings_vs_ultra_pct": _savings(score.cost_usd, scores["always-ultra"][i].cost_usd),
+        }
+        for i, score in enumerate(scores["cascade"])
+    ]
+    summary["cascade_vs_ultra_cost_savings_pct"] = summary["cascade_rotations"][0]["savings_vs_ultra_pct"]
     summary["sample_cascade_traces"] = [
         {
             "task_id": d.task_id,
@@ -157,18 +235,42 @@ def run_benchmark(client: TokenFactoryClient | None = None) -> dict[str, Any]:
                 for h in d.hops
             ],
         }
-        for d in decisions_by_strategy["cascade"]
+        for d in canonical["cascade"]
     ]
     return summary
 
 
+def _limit(value: str) -> Decimal:
+    try:
+        number = Decimal(value)
+    except InvalidOperation as exc:
+        raise argparse.ArgumentTypeError("expected a decimal") from exc
+    if not number.is_finite() or number < 0:
+        raise argparse.ArgumentTypeError("limit must be finite and non-negative")
+    return number
+
+
 def main() -> None:
-    report = run_benchmark()
-    out_dir = Path(__file__).resolve().parent.parent / "data"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / "benchmark_report.json"
-    out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    print(json.dumps(report, indent=2))
+    parser = argparse.ArgumentParser(description="Offline contract-pass and cost evaluation")
+    parser.add_argument("--budget-usd", type=_limit, help="Maximum whole-batch spend across rotations")
+    parser.add_argument("--max-p95-ms", type=_limit, help="Maximum per-rotation p95 latency")
+    parser.add_argument("--check", action="store_true", help="Compare the default run with the tracked report")
+    args = parser.parse_args()
+    constrained = args.budget_usd is not None or args.max_p95_ms is not None
+    if args.check and constrained:
+        parser.error("--check requires an unconstrained run")
+    report = run_benchmark(budget_usd=args.budget_usd, max_p95_ms=args.max_p95_ms)
+    output = json.dumps(report, indent=2) + "\n"
+    if args.check:
+        if not REPORT_PATH.is_file() or REPORT_PATH.read_bytes() != output.encode("utf-8"):
+            parser.error("benchmark_report.json is missing or stale")
+        print("Verified benchmark_report.json byte-for-byte")
+    elif constrained:
+        print(json.dumps(report["policy"], indent=2))
+    else:
+        REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        REPORT_PATH.write_text(output, encoding="utf-8")
+        print(output, end="")
 
 
 if __name__ == "__main__":
