@@ -1,0 +1,116 @@
+name: Build NemotronSpec Cloud Demo Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/scripts/build_demo_assets.py"
+      - ".github/workflows/build-demo-release.yml"
+      - "src/**"
+      - "tests/**"
+      - "data/benchmark_report.json"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag"
+        required: false
+        default: "demo-release-v1"
+      vimeo_privacy:
+        description: "Vimeo view setting"
+        required: false
+        default: "anybody"
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install media tools and fonts
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+
+      - name: Install Python build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest pillow reportlab
+
+      - name: Run tests, benchmark, and render the deck
+        run: python3 .github/scripts/build_demo_assets.py
+
+      - name: Encode 1080p H.264/AAC demo video
+        run: |
+          ffmpeg -y \
+            -loop 1 -t 13 -i build/slides/slide_01.png \
+            -loop 1 -t 13 -i build/slides/slide_02.png \
+            -loop 1 -t 13 -i build/slides/slide_03.png \
+            -loop 1 -t 13 -i build/slides/slide_04.png \
+            -loop 1 -t 13 -i build/slides/slide_05.png \
+            -loop 1 -t 13 -i build/slides/slide_06.png \
+            -loop 1 -t 13 -i build/slides/slide_07.png \
+            -loop 1 -t 13 -i build/slides/slide_08.png \
+            -f lavfi -t 100.5 -i "aevalsrc=0.025*sin(2*PI*196*t)+0.018*sin(2*PI*246.94*t)+0.012*sin(2*PI*293.66*t):s=44100:c=stereo" \
+            -filter_complex "[0:v][1:v]xfade=transition=fade:duration=0.5:offset=12.5[v01];[v01][2:v]xfade=transition=fade:duration=0.5:offset=25[v02];[v02][3:v]xfade=transition=fade:duration=0.5:offset=37.5[v03];[v03][4:v]xfade=transition=fade:duration=0.5:offset=50[v04];[v04][5:v]xfade=transition=fade:duration=0.5:offset=62.5[v05];[v05][6:v]xfade=transition=fade:duration=0.5:offset=75[v06];[v06][7:v]xfade=transition=fade:duration=0.5:offset=87.5,format=yuv420p[vout];[8:a]afade=t=in:st=0:d=1.5,afade=t=out:st=98.5:d=2[aout]" \
+            -map "[vout]" -map "[aout]" -t 100.5 \
+            -c:v libx264 -preset medium -crf 22 -r 30 -movflags +faststart \
+            -c:a aac -b:a 128k dist/nemotron-router-demo.mp4
+          ffprobe -v error -show_entries format=duration,size -show_entries stream=codec_name,width,height -of default=noprint_wrappers=1 dist/nemotron-router-demo.mp4
+          pdfinfo dist/nemotron-router-pitch-deck.pdf | head -n 12
+
+      - name: Publish GitHub Release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag || 'demo-release-v1' }}
+        run: |
+          notes="Automated cloud build of the NemotronSpec 1080p demo, 8-slide PDF pitch deck, and audit report."
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" \
+              dist/nemotron-router-demo.mp4 \
+              dist/nemotron-router-pitch-deck.pdf \
+              dist/nemotron-router-audit-report.md --clobber
+          else
+            gh release create "$RELEASE_TAG" \
+              dist/nemotron-router-demo.mp4 \
+              dist/nemotron-router-pitch-deck.pdf \
+              dist/nemotron-router-audit-report.md \
+              --title "NemotronSpec Cloud Demo ($RELEASE_TAG)" --notes "$notes"
+          fi
+          {
+            echo "## Release artifacts"
+            echo "- MP4: https://github.com/${{ github.repository }}/releases/download/${RELEASE_TAG}/nemotron-router-demo.mp4"
+            echo "- PDF: https://github.com/${{ github.repository }}/releases/download/${RELEASE_TAG}/nemotron-router-pitch-deck.pdf"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Optional Vimeo TUS upload
+        env:
+          VIMEO_ACCESS_TOKEN: ${{ secrets.VIMEO_ACCESS_TOKEN }}
+          VIMEO_PRIVACY: ${{ inputs.vimeo_privacy || 'anybody' }}
+          RELEASE_TAG: ${{ inputs.release_tag || 'demo-release-v1' }}
+        run: |
+          if [ -z "${VIMEO_ACCESS_TOKEN:-}" ]; then
+            echo "VIMEO_ACCESS_TOKEN is not configured; skipping cloud-to-cloud upload."
+            exit 0
+          fi
+          file="dist/nemotron-router-demo.mp4"
+          size=$(stat -c%s "$file")
+          response=$(curl -sS -X POST "https://api.vimeo.com/me/videos" \
+            -H "Authorization: bearer ${VIMEO_ACCESS_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -H "Accept: application/vnd.vimeo.*+json;version=3.4" \
+            -d "{\"upload\":{\"approach\":\"tus\",\"size\":\"${size}\"},\"name\":\"NemotronSpec Cloud Demo\",\"privacy\":{\"view\":\"${VIMEO_PRIVACY}\"}}")
+          upload_link=$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("upload",{}).get("upload_link",""))' <<< "$response")
+          vimeo_link=$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("link",""))' <<< "$response")
+          test -n "$upload_link"
+          curl -sS -f -X PATCH "$upload_link" -H "Tus-Resumable: 1.0.0" -H "Upload-Offset: 0" -H "Content-Type: application/offset+octet-stream" --data-binary "@${file}" >/dev/null
+          echo "Vimeo URL: ${vimeo_link}" >> "$GITHUB_STEP_SUMMARY"
+          gh release edit "$RELEASE_TAG" --notes "NemotronSpec cloud demo. Vimeo: ${vimeo_link}"
