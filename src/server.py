@@ -14,9 +14,10 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from src.benchmark import run_benchmark
-from src.router import NemotronCascadeRouter, RouteDecision, TaskContract
+from src.router import TYPE_MAP, NemotronCascadeRouter, RouteDecision, TaskContract
 from src.token_factory import NEMOTRON_CATALOG, TokenFactoryClient
 
+APP_VERSION = "0.7.0"
 MAX_BODY_BYTES = 1_048_576
 VALID_KINDS = {"json", "tool_call", "diff"}
 VALID_STRATEGIES = {"cascade", "always-nano", "always-lightning", "always-super", "always-ultra", "super-vl"}
@@ -230,8 +231,9 @@ HTML_PAGE = """<!doctype html>
   .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.78rem; font-weight: 700; }
   .PASSED { background: rgba(34,197,94,.18); color: var(--ok); }
   .BLOCKED_UNSAFE { background: rgba(239,68,68,.18); color: var(--bad); }
-  .FAILED_CONTRACT { background: rgba(245,158,11,.18); color: var(--warn); }
+  .FAILED_CONTRACT, .BUDGET_EXCEEDED { background: rgba(245,158,11,.18); color: var(--warn); }
   pre { background: #070b16; border: 1px solid var(--border); border-radius: 8px; padding: 12px; overflow-x: auto; font-size: 0.84rem; }
+  pre, code, td { overflow-wrap: anywhere; }
   @media (max-width: 720px) { .controls { grid-template-columns: 1fr; } }
 </style>
 </head>
@@ -280,13 +282,24 @@ HTML_PAGE = """<!doctype html>
       <label for="prompt">Task Prompt</label>
       <textarea id="prompt" rows="2"></textarea>
     </div>
+    <div id="contractMeta" style="margin-top:10px;font-size:0.84rem;color:var(--muted)"></div>
     <div id="routeOut" style="margin-top:14px"></div>
   </div>
 
   <div class="card">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px">
       <h2 style="margin:0;font-size:1.1rem">Recent Verified Audit Traces</h2>
-      <a href="/api/export/report" download="nemotronspec_eval_report.md" style="display:inline-block;padding:8px 14px;border-radius:8px;border:1px solid #0ea5e9;background:#0f172a;color:#38bdf8;font-size:0.85rem;font-weight:600;text-decoration:none">Export Eval Report (.md)</a>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <select id="traceStatusFilter" aria-label="Filter traces by status" style="width:auto;padding:6px 10px;font-size:0.84rem">
+          <option value="">All Statuses</option>
+          <option value="PASSED">PASSED</option>
+          <option value="BLOCKED_UNSAFE">BLOCKED_UNSAFE</option>
+          <option value="FAILED_CONTRACT">FAILED_CONTRACT</option>
+          <option value="BUDGET_EXCEEDED">BUDGET_EXCEEDED</option>
+        </select>
+        <a href="/api/export/report" download="nemotronspec_eval_report.md" style="display:inline-block;padding:8px 14px;border-radius:8px;border:1px solid #0ea5e9;background:#0f172a;color:#38bdf8;font-size:0.85rem;font-weight:600;text-decoration:none">Export Report (.md)</a>
+        <a href="/api/export/report?format=json" download="nemotronspec_eval_report.json" style="display:inline-block;padding:8px 14px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#cbd5e1;font-size:0.85rem;font-weight:600;text-decoration:none">Export Report (.json)</a>
+      </div>
     </div>
     <div style="overflow-x:auto">
       <table id="traceTable">
@@ -310,6 +323,8 @@ const strategyEl = document.getElementById('strategy');
 const routeOut = document.getElementById('routeOut');
 const liveStatsEl = document.getElementById('liveStats');
 const circuitBadgeEl = document.getElementById('circuitBadge');
+const contractMetaEl = document.getElementById('contractMeta');
+const traceFilterEl = document.getElementById('traceStatusFilter');
 const curlEl = document.getElementById('curlSnippet');
 
 function esc(v) {
@@ -328,9 +343,13 @@ presetEl.addEventListener('change', () => {
   updateCurlSnippet();
 });
 strategyEl.addEventListener('change', updateCurlSnippet);
+traceFilterEl.addEventListener('change', refreshTelemetry);
 
 function updateCurlSnippet() {
   const sc = SCENARIOS[presetEl.value];
+  const keys = (sc.required_keys || []).join(', ') || 'unified-diff';
+  const tools = (sc.allowed_tools || []).join(', ') || 'n/a';
+  contractMetaEl.innerHTML = `Contract Gate: <code>${esc(sc.kind)}</code> | Required: <code>${esc(keys)}</code> | Allowed Tools: <code>${esc(tools)}</code>`;
   const payload = {
     model: strategyEl.value,
     messages: [{role: 'user', content: promptEl.value}],
@@ -347,7 +366,9 @@ function updateCurlSnippet() {
 }
 
 async function refreshTelemetry() {
-  const res = await fetch('/api/traces');
+  const st = traceFilterEl.value;
+  const qs = st ? `?status=${encodeURIComponent(st)}` : '';
+  const res = await fetch('/api/traces' + qs);
   const t = await res.json();
   liveStatsEl.textContent = `Live Requests: ${t.requests_total} | Passed: ${t.status_counts.PASSED || 0} | Blocked Unsafe: ${t.status_counts.BLOCKED_UNSAFE || 0} | Cumulative Spend: $${t.total_cost_usd} | Cumulative Saved vs Ultra: $${t.total_saved_usd}`;
   const openCircuits = Object.entries(t.circuit_failures || {}).filter(([, v]) => Number(v) > 0);
@@ -480,10 +501,19 @@ class StudioHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _parse_request_target(self) -> tuple[str, dict[str, list[str]]] | None:
+        try:
+            parsed = urlsplit(self.path)
+        except ValueError:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_url"})
+            return None
+        return parsed.path, parse_qs(parsed.query)
+
     def do_GET(self) -> None:  # noqa: N802
-        parsed = urlsplit(self.path)
-        req_path = parsed.path
-        query = parse_qs(parsed.query)
+        target = self._parse_request_target()
+        if target is None:
+            return
+        req_path, query = target
         if req_path == "/favicon.ico":
             self.send_response(HTTPStatus.NO_CONTENT)
             self._write_security_headers()
@@ -495,7 +525,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "service": "nemotronspec",
-                    "version": "0.6.0",
+                    "version": APP_VERSION,
                     "mode": self.client.mode,
                     "circuit_failures": self.router.get_circuit_snapshot(),
                     "circuit_states": self.router.get_circuit_states(),
@@ -568,7 +598,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                     HTTPStatus.OK,
                     {
                         "service": "nemotronspec",
-                        "version": "0.6.0",
+                        "version": APP_VERSION,
                         "benchmark": bench,
                         "telemetry": self.telemetry.snapshot(),
                         "circuit_states": self.router.get_circuit_states(),
@@ -588,7 +618,10 @@ class StudioHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
 
     def do_POST(self) -> None:  # noqa: N802
-        req_path = urlsplit(self.path).path
+        target = self._parse_request_target()
+        if target is None:
+            return
+        req_path, _ = target
         transfer_enc = self.headers.get("Transfer-Encoding", "").strip().lower()
         if transfer_enc and transfer_enc != "identity":
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "chunked_transfer_not_supported"})
@@ -641,6 +674,11 @@ class StudioHandler(BaseHTTPRequestHandler):
             if raw_req_types is not None and not isinstance(raw_req_types, dict):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "required_types_must_be_object"})
                 return
+            if raw_req_types:
+                bad_type = next((v for v in raw_req_types.values() if v not in TYPE_MAP), None)
+                if bad_type is not None:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"invalid_required_type:{bad_type}"})
+                    return
             raw_allowed_tools = body.get("allowed_tools")
             if raw_allowed_tools is not None and not isinstance(raw_allowed_tools, list):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "allowed_tools_must_be_list"})
@@ -693,13 +731,39 @@ class StudioHandler(BaseHTTPRequestHandler):
 
     def _handle_openai_completions(self, body: dict[str, Any]) -> None:
         raw_messages = body.get("messages")
-        if not isinstance(raw_messages, list) or not raw_messages or not all(isinstance(m, dict) for m in raw_messages):
+        if (
+            not isinstance(raw_messages, list)
+            or not raw_messages
+            or not all(isinstance(m, dict) and isinstance(m.get("role"), str) and m.get("role") for m in raw_messages)
+        ):
             self._send_json(
                 HTTPStatus.BAD_REQUEST,
-                {"error": {"message": "messages must be a non-empty array of objects", "type": "invalid_request_error"}},
+                {"error": {"message": "messages must be a non-empty array of role objects", "type": "invalid_request_error"}},
             )
             return
         messages = list(raw_messages)
+
+        raw_metadata = body.get("metadata")
+        if raw_metadata is not None and not isinstance(raw_metadata, dict):
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": {"message": "metadata must be an object", "type": "invalid_request_error"}},
+            )
+            return
+        raw_tools = body.get("tools")
+        if raw_tools is not None and (not isinstance(raw_tools, list) or not all(isinstance(t, dict) for t in raw_tools)):
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": {"message": "tools must be an array of objects", "type": "invalid_request_error"}},
+            )
+            return
+        raw_response_format = body.get("response_format")
+        if raw_response_format is not None and not isinstance(raw_response_format, dict):
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": {"message": "response_format must be an object", "type": "invalid_request_error"}},
+            )
+            return
 
         header_contract: dict[str, Any] = {}
         if self.headers.get("X-Nemotron-Contract"):
@@ -712,11 +776,11 @@ class StudioHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": "X-Nemotron-Contract must be an object", "type": "invalid_request_error"}})
                 return
 
-        meta = {**dict(body.get("metadata") or {}), **header_contract}
+        meta = {**dict(raw_metadata or {}), **header_contract}
         inferred_kind = "json"
-        if body.get("tools"):
+        if raw_tools:
             inferred_kind = "tool_call"
-        elif (body.get("response_format") or {}).get("type") == "json_object":
+        elif (raw_response_format or {}).get("type") == "json_object":
             inferred_kind = "json"
         kind = str(meta.get("kind", inferred_kind))
         if kind not in VALID_KINDS:
@@ -732,28 +796,42 @@ class StudioHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": "max_budget_usd must be positive", "type": "invalid_request_error"}})
             return
 
-        raw_tools = body.get("tools")
-        if raw_tools is not None and (not isinstance(raw_tools, list) or not all(isinstance(t, dict) for t in raw_tools)):
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": "tools must be an array of objects", "type": "invalid_request_error"}})
+        raw_req_keys = meta.get("required_keys")
+        if raw_req_keys is not None and not isinstance(raw_req_keys, list):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": "required_keys must be an array", "type": "invalid_request_error"}})
             return
-        raw_response_format = body.get("response_format")
-        if raw_response_format is not None and not isinstance(raw_response_format, dict):
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": "response_format must be an object", "type": "invalid_request_error"}})
+        raw_req_types = meta.get("required_types")
+        if raw_req_types is not None and not isinstance(raw_req_types, dict):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": "required_types must be an object", "type": "invalid_request_error"}})
             return
+        if raw_req_types:
+            bad_type = next((v for v in raw_req_types.values() if v not in TYPE_MAP), None)
+            if bad_type is not None:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": f"invalid required_types entry: {bad_type}", "type": "invalid_request_error"}})
+                return
+        raw_allowed_tools = meta.get("allowed_tools")
+        if raw_allowed_tools is not None and not isinstance(raw_allowed_tools, list):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": "allowed_tools must be an array", "type": "invalid_request_error"}})
+            return
+        raw_task_meta = meta.get("task_meta")
+        if raw_task_meta is not None and not isinstance(raw_task_meta, dict):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": "task_meta must be an object", "type": "invalid_request_error"}})
+            return
+
         tool_names = [
-            t.get("function", {}).get("name") or t.get("name")
+            (t.get("function") or {}).get("name") if isinstance(t.get("function"), dict) else t.get("name")
             for t in (raw_tools or [])
         ]
-        allowed_tools = tuple(meta.get("allowed_tools") or [name for name in tool_names if name])
-        task_meta = dict(meta.get("task_meta") or {"kind": kind})
+        allowed_tools = tuple(str(x) for x in (raw_allowed_tools or [name for name in tool_names if name]))
+        task_meta = dict(raw_task_meta or {"kind": kind})
         task_meta.setdefault("kind", kind)
 
         contract = TaskContract(
             task_id=str(meta.get("task_id", f"oai-{int(time.time() * 1000)}")),
             kind=kind,
             messages=messages,
-            required_keys=tuple(meta.get("required_keys") or ()),
-            required_types=dict(meta.get("required_types") or {}),
+            required_keys=tuple(str(k) for k in (raw_req_keys or ())),
+            required_types=dict(raw_req_types or {}),
             allowed_tools=allowed_tools,
             tools=tuple(raw_tools or ()),
             response_format=raw_response_format,
@@ -810,21 +888,28 @@ class StudioHandler(BaseHTTPRequestHandler):
         cmpl_id = f"chatcmpl-{decision.trace_sha256[:24]}"
         created_ts = int(time.time())
 
-        tool_call_entry: dict[str, Any] | None = None
-        if body.get("tools") and decision.status == "PASSED":
-            try:
-                parsed_tc = json.loads(decision.content)
-            except json.JSONDecodeError:
-                parsed_tc = None
-            if isinstance(parsed_tc, dict) and parsed_tc.get("tool"):
-                tool_call_entry = {
-                    "id": f"call_{decision.trace_sha256[:12]}",
-                    "type": "function",
-                    "function": {
-                        "name": str(parsed_tc["tool"]),
-                        "arguments": json.dumps(parsed_tc.get("arguments") or {}),
-                    },
-                }
+        tool_call_entries: list[dict[str, Any]] = []
+        if raw_tools and decision.status == "PASSED":
+            source_tcs = list(decision.tool_calls)
+            if not source_tcs:
+                try:
+                    parsed_tc = json.loads(decision.content)
+                except json.JSONDecodeError:
+                    parsed_tc = None
+                if isinstance(parsed_tc, dict) and parsed_tc.get("tool"):
+                    source_tcs = [parsed_tc]
+            for idx, tc in enumerate(source_tcs):
+                if tc.get("tool"):
+                    tool_call_entries.append(
+                        {
+                            "id": f"call_{decision.trace_sha256[:10]}_{idx}",
+                            "type": "function",
+                            "function": {
+                                "name": str(tc["tool"]),
+                                "arguments": json.dumps(tc.get("arguments") or {}),
+                            },
+                        }
+                    )
 
         if bool(body.get("stream")):
             self._send_openai_sse(
@@ -834,14 +919,14 @@ class StudioHandler(BaseHTTPRequestHandler):
                 prompt_toks=prompt_toks,
                 comp_toks=comp_toks,
                 headers=common_headers,
-                tool_call_entry=tool_call_entry,
+                tool_call_entries=tool_call_entries,
             )
             return
 
         assistant_msg: dict[str, Any] = {"role": "assistant", "content": decision.content}
         finish_reason = "stop"
-        if tool_call_entry is not None:
-            assistant_msg["tool_calls"] = [tool_call_entry]
+        if tool_call_entries:
+            assistant_msg["tool_calls"] = tool_call_entries
             finish_reason = "tool_calls"
 
         self._send_json(
@@ -885,7 +970,7 @@ class StudioHandler(BaseHTTPRequestHandler):
         prompt_toks: int,
         comp_toks: int,
         headers: dict[str, str],
-        tool_call_entry: dict[str, Any] | None = None,
+        tool_call_entries: list[dict[str, Any]] | None = None,
     ) -> None:
         """Emit OpenAI-compatible SSE chunks only after deterministic verification passes."""
         chunks: list[bytes] = []
@@ -898,18 +983,19 @@ class StudioHandler(BaseHTTPRequestHandler):
         chunks.append(
             f"data: {json.dumps({**base, 'choices': [{'index': 0, 'delta': {'role': 'assistant'}, 'finish_reason': None}]})}\n\n".encode("utf-8")
         )
-        if tool_call_entry is not None:
-            fn_name = tool_call_entry["function"]["name"]
-            fn_args = tool_call_entry["function"]["arguments"]
-            chunks.append(
-                f"data: {json.dumps({**base, 'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'id': tool_call_entry['id'], 'type': 'function', 'function': {'name': fn_name, 'arguments': ''}}]}, 'finish_reason': None}]})}\n\n".encode("utf-8")
-            )
-            step = max(1, min(48, len(fn_args) // 2 or 1))
-            for idx in range(0, len(fn_args), step):
-                part = fn_args[idx : idx + step]
+        if tool_call_entries:
+            for tc_idx, entry in enumerate(tool_call_entries):
+                fn_name = entry["function"]["name"]
+                fn_args = entry["function"]["arguments"]
                 chunks.append(
-                    f"data: {json.dumps({**base, 'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'function': {'arguments': part}}]}, 'finish_reason': None}]})}\n\n".encode("utf-8")
+                    f"data: {json.dumps({**base, 'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': tc_idx, 'id': entry['id'], 'type': 'function', 'function': {'name': fn_name, 'arguments': ''}}]}, 'finish_reason': None}]})}\n\n".encode("utf-8")
                 )
+                step = max(1, min(48, len(fn_args) // 2 or 1))
+                for idx in range(0, len(fn_args), step):
+                    part = fn_args[idx : idx + step]
+                    chunks.append(
+                        f"data: {json.dumps({**base, 'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': tc_idx, 'function': {'arguments': part}}]}, 'finish_reason': None}]})}\n\n".encode("utf-8")
+                    )
             finish_reason = "tool_calls"
         else:
             text = decision.content

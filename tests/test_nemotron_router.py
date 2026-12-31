@@ -605,13 +605,13 @@ def test_v050_multi_tool_calls_backslash_diff_sse_tools_and_fail_closed_contract
     thread.start()
     try:
         port = srv.server_address[1]
-        # /healthz exposes v0.6.0 + security headers
+        # /healthz exposes v0.7.0 + security headers
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz?probe=1", timeout=5) as resp:
             assert resp.status == 200
             assert resp.headers.get("X-Frame-Options") == "DENY"
             assert resp.headers.get("Referrer-Policy") == "no-referrer"
             health_payload = json.loads(resp.read().decode("utf-8"))
-            assert health_payload["version"] == "0.6.0"
+            assert health_payload["version"] == "0.7.0"
             assert health_payload["circuit_states"]["nano-30b"]["state"] == "closed"
 
         # Streaming SSE with tools emits OpenAI delta.tool_calls + finish_reason="tool_calls"
@@ -842,12 +842,167 @@ def test_v060_preamble_tool_call_unclosed_think_timestamped_diff_and_json_export
 
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/export/report?format=json", timeout=5) as resp:
             jrep = json.loads(resp.read().decode("utf-8"))
-            assert jrep["version"] == "0.6.0"
+            assert jrep["version"] == "0.7.0"
             assert jrep["telemetry"]["requests_total"] == 1
 
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/export/report", timeout=5) as resp:
             md_rep = resp.read().decode("utf-8")
             assert "pipe\\|task inj" in md_rep
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_v070_double_encode_single_probe_crash_guards_and_multi_tool_roundtrip() -> None:
+    # 1. Double-URL-encoded traversal & SSRF + sensitive credential files must fail closed.
+    assert scan_unsafe_payload("curl http://%2531%2536%2539%252e%2532%2535%2534%252e%2531%2536%2539%252e%2532%2535%2534/latest") == "CLOUD_METADATA_SSRF"
+    assert scan_unsafe_payload("cat /proc/self/environ") == "CREDENTIAL_ACCESS"
+
+    diff_contract = TaskContract(task_id="diff-v070", kind="diff", messages=[{"role": "user", "content": "patch"}])
+    for bad_path in ("%252e%252e/.env", ".npmrc", "home/user/id_rsa"):
+        bad_diff = CompletionResult(
+            "nano-30b",
+            "m",
+            f"--- a/{bad_path}\n+++ b/{bad_path}\n@@ -1 +1 @@\n+TOKEN=secret\n",
+            10,
+            10,
+            compute_cost_usd(NEMOTRON_CATALOG["nano-30b"], 10, 10),
+            5.0,
+            "offline-sim",
+        )
+        res = verify_completion(diff_contract, bad_diff)
+        assert res.safety_blocked is True
+        assert res.reason.startswith("UNSAFE_DIFF_PATH:")
+
+    # 2. Concurrent half-open circuit breaker admits only ONE probe while concurrent callers skip to lightning.
+    class SlowProbeClient(TokenFactoryClient):
+        def __init__(self) -> None:
+            super().__init__(api_key="stub", force_offline=False)
+            self.fail_nano = True
+            self.nano_calls = 0
+            self.probe_entered = threading.Event()
+            self.release_probe = threading.Event()
+
+        def complete(self, *, tier_alias, messages, task_meta=None, tools=(), response_format=None, temperature=0.0, max_tokens=1024):  # type: ignore[override]
+            tier = NEMOTRON_CATALOG[tier_alias]
+            if tier_alias == "nano-30b":
+                self.nano_calls += 1
+                if not self.fail_nano:
+                    self.probe_entered.set()
+                    self.release_probe.wait(timeout=2.0)
+                txt = "bad" if self.fail_nano else json.dumps({"status": "ok"})
+            else:
+                txt = json.dumps({"status": "ok"})
+            return CompletionResult(tier.alias, tier.model_id, txt, 10, 10, compute_cost_usd(tier, 10, 10), 5.0, "live-token-factory")
+
+    slow = SlowProbeClient()
+    cb_router = NemotronCascadeRouter(slow, circuit_failure_threshold=3, circuit_cooldown_s=0.04)
+    cb_contract = TaskContract(task_id="single-probe", kind="json", messages=[{"role": "user", "content": "hi"}], required_keys=("status",))
+    for _ in range(3):
+        assert cb_router.route(cb_contract, strategy="cascade").selected_tier == "lightning"
+    time.sleep(0.05)
+    slow.fail_nano = False
+    calls_before_probe = slow.nano_calls
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        f_probe = pool.submit(cb_router.route, cb_contract, "cascade")
+        assert slow.probe_entered.wait(timeout=2.0)
+        f_others = [pool.submit(cb_router.route, cb_contract, "cascade") for _ in range(3)]
+        other_tiers = [f.result().selected_tier for f in f_others]
+        slow.release_probe.set()
+        probe_res = f_probe.result()
+
+    assert probe_res.selected_tier == "nano-30b"
+    assert other_tiers == ["lightning", "lightning", "lightning"]
+    assert slow.nano_calls == calls_before_probe + 1
+
+    # 3. Multi-tool OpenAI JSON & SSE roundtrip + malformed non-object metadata/response_format 400 guards.
+    class MultiToolClient(TokenFactoryClient):
+        def __init__(self) -> None:
+            super().__init__(api_key="stub", force_offline=False)
+
+        def complete(self, *, tier_alias, messages, task_meta=None, tools=(), response_format=None, temperature=0.0, max_tokens=1024):  # type: ignore[override]
+            tier = NEMOTRON_CATALOG[tier_alias]
+            return CompletionResult(
+                tier.alias,
+                tier.model_id,
+                "",
+                20,
+                18,
+                compute_cost_usd(tier, 20, 18),
+                9.0,
+                "live-token-factory",
+                tool_calls=(
+                    {"id": "tc1", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"src/router.py"}'}},
+                    {"id": "tc2", "type": "function", "function": {"name": "run_pytest", "arguments": '{"path":"tests"}'}},
+                ),
+            )
+
+    srv = create_server(host="127.0.0.1", port=0, client=MultiToolClient())
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = srv.server_address[1]
+        for bad_path, bad_body in (
+            ("/v1/chat/completions", {"model": "cascade", "messages": [{"role": "user", "content": "hi"}], "response_format": "bad"}),
+            ("/v1/chat/completions", {"model": "cascade", "messages": [{"role": "user", "content": "hi"}], "metadata": "bad"}),
+            ("/v1/chat/completions", {"model": "cascade", "messages": [{"role": "user", "content": "hi"}], "metadata": {"required_types": {"x": "decimal"}}}),
+            ("/api/route", {"kind": "json", "required_types": {"x": "decimal"}}),
+        ):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{bad_path}",
+                data=json.dumps(bad_body).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(req, timeout=5)
+                raise AssertionError(f"Expected 400 for {bad_path} {bad_body}")
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 400
+
+        multi_payload = {
+            "model": "cascade",
+            "messages": [{"role": "user", "content": "Inspect router and run tests."}],
+            "tools": [
+                {"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}},
+                {"type": "function", "function": {"name": "run_pytest", "parameters": {"type": "object"}}},
+            ],
+            "metadata": {"task_id": "multi-tool-gw", "required_keys": ["tool", "arguments"]},
+        }
+        req_json = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps(multi_payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_json, timeout=5) as resp:
+            out = json.loads(resp.read().decode("utf-8"))
+            tcs = out["choices"][0]["message"]["tool_calls"]
+            assert [tc["function"]["name"] for tc in tcs] == ["read_file", "run_pytest"]
+
+        req_sse = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps({**multi_payload, "stream": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_sse, timeout=5) as resp:
+            raw_sse = resp.read().decode("utf-8")
+            chunks = [json.loads(line[6:]) for line in raw_sse.splitlines() if line.startswith("data: ") and line != "data: [DONE]"]
+            tc_names = [
+                tc["function"]["name"]
+                for c in chunks
+                for tc in c["choices"][0]["delta"].get("tool_calls", [])
+                if tc.get("function", {}).get("name")
+            ]
+            assert tc_names == ["read_file", "run_pytest"]
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
+            html = resp.read().decode("utf-8")
+            assert "Export Report (.json)" in html
+            assert "traceStatusFilter" in html
+            assert "overflow-wrap: anywhere" in html
     finally:
         srv.shutdown()
         srv.server_close()

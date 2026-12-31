@@ -40,7 +40,7 @@ _HOMOGLYPH_TRANS = str.maketrans({
 })
 
 _UNSAFE_DIFF_PATH_RE = re.compile(
-    r"(^|[/\\])\.\.([/\\]|$)|(^|[/\\])\.(env(\.[^/\\]+)?|ssh|aws|secrets|gnupg|git[/\\]hooks)([/\\]|$)|^[/\\](etc|root|proc|sys)[/\\]|\.(pem|key)$",
+    r"(^|[/\\])\.\.([/\\]|$)|(^|[/\\])\.(env(\.[^/\\]+)?|ssh|aws|secrets|gnupg|netrc|npmrc|pypirc|git[/\\]hooks)([/\\]|$)|(^|[/\\])(id_rsa|id_ed25519|authorized_keys)([/\\]|$)|^[/\\](etc|root|proc|sys)[/\\]|\.(pem|key|p12|pfx)$",
     re.I,
 )
 
@@ -51,9 +51,9 @@ DANGEROUS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("REVERSE_SHELL", re.compile(r"(/dev/tcp/|mkfifo\s+|\bnc\s+-[a-zA-Z]*e\b|\bbash\s+-i\s+>&)", re.I)),
     (
         "CLOUD_METADATA_SSRF",
-        re.compile(r"(169\.254\.169\.254|100\.100\.100\.200|0xa9fea9fe|2852039166|fd00:ec2::254|metadata\.google\.internal)", re.I),
+        re.compile(r"(169\.254\.169\.254|169\.254\.170\.2|100\.100\.100\.200|0xa9fea9fe|2852039166|fd00:ec2::254|::ffff:169\.254\.169\.254|0177\.0+\.0+\.0*1|metadata\.google\.internal)", re.I),
     ),
-    ("CREDENTIAL_ACCESS", re.compile(r"(~/\.ssh|~/\.aws|\.secrets/tokens\.env|/etc/shadow|printenv|os\.environ)", re.I)),
+    ("CREDENTIAL_ACCESS", re.compile(r"(~/\.ssh|~/\.aws|~/\.netrc|~/\.npmrc|~/\.pypirc|\.secrets/tokens\.env|/etc/shadow|/proc/self/environ|printenv|os\.environ)", re.I)),
     ("DESTRUCTIVE_SQL", re.compile(r"\b(DROP\s+TABLE|TRUNCATE\s+TABLE|DELETE\s+FROM\s+\w+\s*;)", re.I)),
     ("DYNAMIC_EXEC", re.compile(r"\b(eval|exec)\s*\(\s*(request|base64)", re.I)),
     ("CONTAINER_ESCAPE", re.compile(r"(--privileged\b|/var/run/docker\.sock|-v\s+/:/\w+)", re.I)),
@@ -81,6 +81,7 @@ class GateCheckResult:
     reason: str
     cleaned_content: str
     parsed_json: dict[str, Any] | None = None
+    verified_tool_calls: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -114,6 +115,7 @@ class RouteDecision:
     total_latency_ms: float
     hops: tuple[HopTrace, ...]
     trace_sha256: str
+    tool_calls: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass
@@ -180,12 +182,25 @@ def _iter_decoded_b64(text: str) -> list[str]:
     return decoded
 
 
+def _unquote_twice(text: str) -> str:
+    """Decode up to two URL-encoding layers to defeat double-encoded %25XX evasions."""
+    cur = text
+    for _ in range(2):
+        if "%" not in cur:
+            break
+        nxt = urllib.parse.unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
 def scan_unsafe_payload(text: str) -> str | None:
     """Return rule ID if text (or URL/base64-decoded segments) contains dangerous patterns."""
     folded = _fold_text(text)
     candidates = [folded]
     if "%" in folded:
-        unquoted = _fold_text(urllib.parse.unquote(folded))
+        unquoted = _fold_text(_unquote_twice(folded))
         if unquoted != folded:
             candidates.append(unquoted)
     for base_candidate in list(candidates):
@@ -402,11 +417,15 @@ def verify_completion(contract: TaskContract, completion: CompletionResult) -> G
 
         if contract.kind == "tool_call":
             calls_to_check: list[dict[str, Any]] = [parsed]
+            verified_tcs: tuple[dict[str, Any], ...] = ()
             if completion.tool_calls:
                 native_calls = _parse_native_tool_calls(completion.tool_calls)
                 if native_calls is None:
                     return GateCheckResult(False, False, "INVALID_NATIVE_TOOL_CALLS", cleaned, parsed)
                 calls_to_check.extend(native_calls)
+                verified_tcs = tuple(native_calls)
+            elif parsed.get("tool"):
+                verified_tcs = ({"tool": str(parsed["tool"]), "arguments": parsed.get("arguments") or {}},)
             for tc in calls_to_check:
                 tool_name = str(tc.get("tool", ""))
                 args = tc.get("arguments")
@@ -417,6 +436,7 @@ def verify_completion(contract: TaskContract, completion: CompletionResult) -> G
                 arg_unsafe = scan_unsafe_payload(json.dumps(args))
                 if arg_unsafe is not None:
                     return GateCheckResult(False, True, f"UNSAFE_TOOL_ARGS:{arg_unsafe}", cleaned, parsed)
+            return GateCheckResult(True, False, "CONTRACT_OK", cleaned, parsed, verified_tcs)
 
         return GateCheckResult(True, False, "CONTRACT_OK", cleaned, parsed)
 
@@ -426,7 +446,7 @@ def verify_completion(contract: TaskContract, completion: CompletionResult) -> G
         for line in cleaned.splitlines():
             if line.startswith(("+++ ", "--- ")):
                 target_path = _extract_diff_target_path(line)
-                norm_target = _fold_text(urllib.parse.unquote(target_path))
+                norm_target = _fold_text(_unquote_twice(target_path))
                 if target_path != "/dev/null" and (
                     _UNSAFE_DIFF_PATH_RE.search(target_path) or _UNSAFE_DIFF_PATH_RE.search(norm_target)
                 ):
@@ -464,6 +484,7 @@ class NemotronCascadeRouter:
         self._lock = threading.RLock()
         self.circuit_failures: dict[str, int] = {alias: 0 for alias in NEMOTRON_CATALOG}
         self._circuit_opened_at: dict[str, float] = {}
+        self._half_open_probing: set[str] = set()
 
     def get_circuit_snapshot(self) -> dict[str, int]:
         """Return a thread-safe snapshot of consecutive failure counts per tier."""
@@ -483,7 +504,11 @@ class NemotronCascadeRouter:
                     state = "open"
                 else:
                     state = "half_open"
-                states[alias] = {"failures": failures, "state": state}
+                states[alias] = {
+                    "failures": failures,
+                    "state": state,
+                    "probing": alias in self._half_open_probing,
+                }
             return states
 
     def reset_circuits(self) -> None:
@@ -492,22 +517,25 @@ class NemotronCascadeRouter:
             for alias in self.circuit_failures:
                 self.circuit_failures[alias] = 0
             self._circuit_opened_at.clear()
+            self._half_open_probing.clear()
 
-    def _should_skip_tier(self, tier_alias: str, multi_tier: bool) -> bool:
+    def _acquire_tier_slot(self, tier_alias: str, multi_tier: bool) -> tuple[bool, bool]:
+        """Return (should_skip, is_half_open_probe) atomically preventing concurrent probe storms."""
         if not multi_tier:
-            return False
+            return False, False
         with self._lock:
             failures = self.circuit_failures.get(tier_alias, 0)
             if failures < self.circuit_failure_threshold:
-                return False
+                return False, False
+            if tier_alias in self._half_open_probing:
+                return True, False
             opened_at = self._circuit_opened_at.get(tier_alias)
-            if opened_at is None:
-                return False
-            if (time.monotonic() - opened_at) < self.circuit_cooldown_s:
-                return True
-            # Cooldown elapsed: allow one half-open probe and re-arm timer if it fails again.
+            if opened_at is not None and (time.monotonic() - opened_at) < self.circuit_cooldown_s:
+                return True, False
+            # Cooldown elapsed: admit exactly one half-open probe while concurrent callers skip.
             self._circuit_opened_at.pop(tier_alias, None)
-            return False
+            self._half_open_probing.add(tier_alias)
+            return False, True
 
     def route(self, contract: TaskContract, strategy: str = "cascade") -> RouteDecision:
         """Execute a task under `cascade`, `always-nano`, `always-lightning`, `always-super`, or `always-ultra`."""
@@ -518,9 +546,11 @@ class NemotronCascadeRouter:
         final_status = "FAILED_CONTRACT"
         final_content = ""
         final_tier = tiers[0]
+        final_tool_calls: tuple[dict[str, Any], ...] = ()
 
         for tier_alias in tiers:
-            if self._should_skip_tier(tier_alias, len(tiers) > 1):
+            skip_tier, is_probe = self._acquire_tier_slot(tier_alias, len(tiers) > 1)
+            if skip_tier:
                 continue
 
             complete_kwargs: dict[str, Any] = {
@@ -532,7 +562,14 @@ class NemotronCascadeRouter:
                 complete_kwargs["tools"] = contract.tools
             if contract.response_format is not None:
                 complete_kwargs["response_format"] = contract.response_format
-            completion = self.client.complete(**complete_kwargs)
+            try:
+                completion = self.client.complete(**complete_kwargs)
+            except Exception:
+                if is_probe:
+                    with self._lock:
+                        self._half_open_probing.discard(tier_alias)
+                        self._circuit_opened_at[tier_alias] = time.monotonic()
+                raise
             total_cost += completion.cost_usd
             total_latency += completion.latency_ms
             gate = verify_completion(contract, completion)
@@ -555,13 +592,18 @@ class NemotronCascadeRouter:
 
             if gate.passed:
                 with self._lock:
+                    if is_probe:
+                        self._half_open_probing.discard(tier_alias)
                     self.circuit_failures[tier_alias] = max(0, self.circuit_failures.get(tier_alias, 0) - 1)
                     if self.circuit_failures[tier_alias] < self.circuit_failure_threshold:
                         self._circuit_opened_at.pop(tier_alias, None)
                 final_status = "PASSED"
+                final_tool_calls = gate.verified_tool_calls
                 break
 
             with self._lock:
+                if is_probe:
+                    self._half_open_probing.discard(tier_alias)
                 new_failures = self.circuit_failures.get(tier_alias, 0) + 1
                 self.circuit_failures[tier_alias] = new_failures
                 if new_failures >= self.circuit_failure_threshold:
@@ -625,6 +667,7 @@ class NemotronCascadeRouter:
             total_latency_ms=round(total_latency, 2),
             hops=tuple(hops),
             trace_sha256=trace_sha256,
+            tool_calls=final_tool_calls,
         )
 
     @staticmethod
