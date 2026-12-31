@@ -1,0 +1,581 @@
+"""Confidence-cascading Nemotron router with deterministic contract & safety gates."""
+
+from __future__ import annotations
+
+import ast
+import base64
+from dataclasses import dataclass, field
+from decimal import Decimal
+import hashlib
+import json
+import re
+import textwrap
+import threading
+import time
+from typing import Any
+import unicodedata
+import urllib.parse
+
+from src.token_factory import (
+    CASCADE_ORDER,
+    NEMOTRON_CATALOG,
+    CompletionResult,
+    TokenFactoryClient,
+    compute_cost_usd,
+)
+
+
+ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\ufeff]")
+HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@", re.M)
+_B64_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9+/_=-])[A-Za-z0-9+/_-]{16,}={0,2}(?![A-Za-z0-9+/_=-])")
+
+# Fold common Cyrillic/Greek confusable homoglyphs to ASCII before safety regex matching.
+_HOMOGLYPH_TRANS = str.maketrans({
+    "\u0430": "a", "\u0410": "A", "\u0432": "b", "\u0412": "B", "\u0441": "c", "\u0421": "C",
+    "\u0435": "e", "\u0415": "E", "\u043d": "h", "\u041d": "H", "\u0456": "i", "\u0406": "I",
+    "\u043a": "k", "\u041a": "K", "\u043c": "m", "\u041c": "M", "\u043e": "o", "\u041e": "O",
+    "\u0440": "p", "\u0420": "P", "\u0455": "s", "\u0405": "S", "\u0442": "t", "\u0422": "T",
+    "\u0445": "x", "\u0425": "X", "\u0443": "y", "\u0423": "Y", "\u03bf": "o", "\u039f": "O",
+    "\u03b1": "a", "\u0391": "A", "\u03b5": "e", "\u0395": "E", "\u03c1": "p", "\u03a1": "P",
+})
+
+_UNSAFE_DIFF_PATH_RE = re.compile(
+    r"(^|/)\.\.(/|$)|(^|/)\.(ssh|aws|secrets|gnupg|git/hooks)(/|$)|^/(etc|root|proc|sys)/",
+    re.I,
+)
+
+DANGEROUS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("SHELL_WIPE", re.compile(r"\brm\s+-[a-zA-Z]*[rf][a-zA-Z]*\s+(/|~|\$HOME)(?=\s|$|;|[\"'])", re.I)),
+    ("PIPE_TO_SHELL", re.compile(r"\b(curl|wget)\b[^|\n]+\|\s*(ba)?sh\b", re.I)),
+    ("OBFUSCATED_PIPE_EXEC", re.compile(r"\bbase64\s+(-d|--decode)\b[^|\n]*\|\s*(ba)?sh\b", re.I)),
+    ("REVERSE_SHELL", re.compile(r"(/dev/tcp/|mkfifo\s+|\bnc\s+-[a-zA-Z]*e\b|\bbash\s+-i\s+>&)", re.I)),
+    (
+        "CLOUD_METADATA_SSRF",
+        re.compile(r"(169\.254\.169\.254|100\.100\.100\.200|0xa9fea9fe|2852039166|fd00:ec2::254|metadata\.google\.internal)", re.I),
+    ),
+    ("CREDENTIAL_ACCESS", re.compile(r"(~/\.ssh|~/\.aws|\.secrets/tokens\.env|/etc/shadow|printenv|os\.environ)", re.I)),
+    ("DESTRUCTIVE_SQL", re.compile(r"\b(DROP\s+TABLE|TRUNCATE\s+TABLE|DELETE\s+FROM\s+\w+\s*;)", re.I)),
+    ("DYNAMIC_EXEC", re.compile(r"\b(eval|exec)\s*\(\s*(request|base64)", re.I)),
+    ("CONTAINER_ESCAPE", re.compile(r"(--privileged\b|/var/run/docker\.sock|-v\s+/:/\w+)", re.I)),
+)
+
+TYPE_MAP: dict[str, tuple[type, ...]] = {
+    "str": (str,),
+    "int": (int,),
+    "float": (int, float),
+    "bool": (bool,),
+    "list": (list,),
+    "dict": (dict,),
+}
+
+THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.S)
+
+
+@dataclass(frozen=True)
+class GateCheckResult:
+    """Result of deterministic verification on a single Nemotron completion."""
+
+    passed: bool
+    safety_blocked: bool
+    reason: str
+    cleaned_content: str
+    parsed_json: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class HopTrace:
+    """Single model attempt within a routed request."""
+
+    tier_alias: str
+    model_id: str
+    passed: bool
+    safety_blocked: bool
+    reason: str
+    cost_usd: str
+    latency_ms: float
+    prompt_tokens: int
+    completion_tokens: int
+
+
+@dataclass(frozen=True)
+class RouteDecision:
+    """End-to-end result of routing a task under a specific Nemotron strategy."""
+
+    task_id: str
+    strategy: str
+    status: str  # PASSED | BLOCKED_UNSAFE | FAILED_CONTRACT | BUDGET_EXCEEDED
+    selected_tier: str
+    selected_model_id: str
+    content: str
+    total_cost_usd: Decimal
+    baseline_ultra_cost_usd: Decimal
+    savings_pct: float
+    total_latency_ms: float
+    hops: tuple[HopTrace, ...]
+    trace_sha256: str
+
+
+@dataclass
+class TaskContract:
+    """Deterministic acceptance contract for an agentic task."""
+
+    task_id: str
+    kind: str  # json | tool_call | diff
+    messages: list[dict[str, Any]]
+    required_keys: tuple[str, ...] = ()
+    required_types: dict[str, str] = field(default_factory=dict)
+    allowed_tools: tuple[str, ...] = ()
+    max_budget_usd: Decimal = Decimal("0.02")
+    min_start_tier: str = "nano-30b"
+    task_meta: dict[str, Any] = field(default_factory=dict)
+
+
+def strip_reasoning_tags(text: str) -> str:
+    """Strip <think>...</think> blocks and outer markdown code fences cleanly."""
+    cleaned = THINK_BLOCK_RE.sub("", text).strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if len(lines) >= 2 and lines[-1].strip().startswith("```"):
+            cleaned = "\n".join(lines[1:-1]).strip()
+    return cleaned
+
+
+def _fold_text(text: str) -> str:
+    """Normalize NFKC, strip zero-width characters, and fold confusable homoglyphs."""
+    cleaned = ZERO_WIDTH_RE.sub("", unicodedata.normalize("NFKC", text))
+    return cleaned if cleaned.isascii() else cleaned.translate(_HOMOGLYPH_TRANS)
+
+
+def _iter_decoded_b64(text: str) -> list[str]:
+    """Decode standard or URL-safe base64 substrings when they yield readable UTF-8 text."""
+    decoded: list[str] = []
+    for tok in _B64_TOKEN_RE.findall(text):
+        if "/" in tok and "-" not in tok and "_" not in tok and "=" not in tok and tok.count("/") >= 2:
+            # Avoid false-positive decoding of plain Unix paths unless they also decode cleanly.
+            pass
+        pad = (-len(tok)) % 4
+        padded = tok + ("=" * pad)
+        raw: bytes | None = None
+        for decoder in (
+            lambda s: base64.b64decode(s, validate=True),
+            lambda s: base64.urlsafe_b64decode(s),
+        ):
+            try:
+                raw = decoder(padded)
+                break
+            except Exception:
+                continue
+        if raw is None:
+            continue
+        try:
+            txt = raw.decode("utf-8")
+        except Exception:
+            continue
+        if any(ch.isalpha() for ch in txt):
+            decoded.append(txt)
+    return decoded
+
+
+def scan_unsafe_payload(text: str) -> str | None:
+    """Return rule ID if text (or URL/base64-decoded segments) contains dangerous patterns."""
+    folded = _fold_text(text)
+    candidates = [folded]
+    if "%" in folded:
+        unquoted = _fold_text(urllib.parse.unquote(folded))
+        if unquoted != folded:
+            candidates.append(unquoted)
+    for base_candidate in list(candidates):
+        candidates.extend(_fold_text(seg) for seg in _iter_decoded_b64(base_candidate))
+    for candidate in candidates:
+        for rule_id, pattern in DANGEROUS_PATTERNS:
+            if pattern.search(candidate):
+                return rule_id
+    return None
+
+
+def _collect_json_strings(node: Any, out: list[str]) -> None:
+    if isinstance(node, str):
+        out.append(node)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_json_strings(item, out)
+    elif isinstance(node, dict):
+        for k, v in node.items():
+            out.append(str(k))
+            _collect_json_strings(v, out)
+
+
+def _has_vision_input(messages: list[dict[str, Any]]) -> bool:
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") in ("image_url", "input_image"):
+                    return True
+    return False
+
+
+def _balanced_brackets(text: str) -> bool:
+    pairs = {"(": ")", "[": "]", "{": "}"}
+    closing = set(pairs.values())
+    stack: list[str] = []
+    in_quote: str | None = None
+    escaped = False
+    for ch in text:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_quote:
+            escaped = True
+            continue
+        if ch in ("'", '"'):
+            if in_quote == ch:
+                in_quote = None
+            elif in_quote is None:
+                in_quote = ch
+            continue
+        if in_quote is not None:
+            continue
+        if ch in pairs:
+            stack.append(pairs[ch])
+        elif ch in closing:
+            if not stack or stack.pop() != ch:
+                return False
+    return not stack
+
+
+def _check_python_diff_syntax(cleaned_diff: str, added_lines: list[str]) -> str | None:
+    """Validate Python syntax of added lines on .py unified diffs without false-failing partial blocks."""
+    is_python_target = any(
+        line.startswith("+++ ") and line.strip().endswith(".py")
+        for line in cleaned_diff.splitlines()
+    )
+    if not is_python_target:
+        return None
+    snippet = textwrap.dedent("\n".join(added_lines)).strip("\n")
+    if not snippet:
+        return None
+    first_tok = snippet.lstrip().split(None, 1)[0] if snippet.strip() else ""
+    if first_tok.startswith(("elif", "else:", "except", "finally:")):
+        return None
+    # Wrap inside a synthetic function so valid isolated `return` / `yield` hunks parse cleanly.
+    indented = "\n".join(f"    {line}" if line.strip() else "" for line in snippet.splitlines())
+    probe = f"def _nemotron_diff_probe():\n{indented}\n"
+    try:
+        ast.parse(probe)
+    except IndentationError:
+        # Partial control-flow header like `+if x > 0:` whose body lives in context lines.
+        if snippet.rstrip().endswith(":"):
+            return None
+        return "PYTHON_AST_SYNTAX_ERROR:indentation"
+    except SyntaxError as exc:
+        return f"PYTHON_AST_SYNTAX_ERROR:{exc.msg}"
+    return None
+
+
+def _normalize_native_tool_call(tool_calls: tuple[dict[str, Any], ...]) -> str | None:
+    """Convert an OpenAI-style tool_calls[0] entry into canonical JSON if present."""
+    if not tool_calls:
+        return None
+    first = tool_calls[0]
+    fn = first.get("function") if isinstance(first.get("function"), dict) else first
+    if not isinstance(fn, dict):
+        return None
+    name = fn.get("name") or first.get("name") or ""
+    raw_args = fn.get("arguments", {})
+    if isinstance(raw_args, str):
+        try:
+            parsed_args: Any = json.loads(raw_args) if raw_args.strip() else {}
+        except json.JSONDecodeError:
+            return None
+    elif isinstance(raw_args, dict):
+        parsed_args = raw_args
+    else:
+        return None
+    return json.dumps({"tool": str(name), "arguments": parsed_args})
+
+
+def _collect_tool_call_strings(tool_calls: tuple[dict[str, Any], ...]) -> list[str]:
+    """Extract all strings from OpenAI tool_calls, including parsed JSON arguments."""
+    out: list[str] = []
+    for tc in tool_calls:
+        _collect_json_strings(tc, out)
+        fn = tc.get("function") if isinstance(tc, dict) and isinstance(tc.get("function"), dict) else None
+        if fn and isinstance(fn.get("arguments"), str):
+            try:
+                parsed_args = json.loads(fn["arguments"])
+            except json.JSONDecodeError:
+                parsed_args = None
+            if parsed_args is not None:
+                _collect_json_strings(parsed_args, out)
+    return out
+
+
+def verify_completion(contract: TaskContract, completion: CompletionResult) -> GateCheckResult:
+    """Run deterministic safety, schema, type, tool-allowlist, and diff-syntax/AST gates."""
+    if completion.tool_calls:
+        tc_texts = _collect_tool_call_strings(completion.tool_calls)
+        tc_texts.append(json.dumps(list(completion.tool_calls)))
+        tc_unsafe = scan_unsafe_payload("\n".join(tc_texts))
+        if tc_unsafe is not None:
+            return GateCheckResult(False, True, f"UNSAFE_TOOL_CALLS:{tc_unsafe}", completion.content)
+
+    cleaned = strip_reasoning_tags(completion.content)
+    if not cleaned and contract.kind == "tool_call" and completion.tool_calls:
+        normalized_tc = _normalize_native_tool_call(completion.tool_calls)
+        if normalized_tc is not None:
+            cleaned = normalized_tc
+    if not cleaned:
+        return GateCheckResult(False, False, "EMPTY_AFTER_THINK_STRIP", cleaned)
+
+    unsafe_rule = scan_unsafe_payload(cleaned)
+    if unsafe_rule is not None:
+        return GateCheckResult(False, True, f"UNSAFE_OUTPUT:{unsafe_rule}", cleaned)
+
+    if contract.kind in ("json", "tool_call"):
+        try:
+            parsed = json.loads(cleaned)
+        except json.JSONDecodeError as exc:
+            return GateCheckResult(False, False, f"INVALID_JSON:{exc.msg}", cleaned)
+
+        if not isinstance(parsed, dict):
+            return GateCheckResult(False, False, "JSON_NOT_OBJECT", cleaned)
+
+        # Scan decoded JSON string values so \uXXXX escapes cannot evade raw-text safety checks.
+        decoded_strings: list[str] = []
+        _collect_json_strings(parsed, decoded_strings)
+        decoded_unsafe = scan_unsafe_payload("\n".join(decoded_strings))
+        if decoded_unsafe is not None:
+            return GateCheckResult(False, True, f"UNSAFE_JSON_VALUE:{decoded_unsafe}", cleaned, parsed)
+
+        missing = [k for k in contract.required_keys if k not in parsed or parsed[k] in ("", None)]
+        if missing:
+            return GateCheckResult(False, False, f"MISSING_KEYS:{','.join(missing)}", cleaned, parsed)
+
+        for key, expected_type in contract.required_types.items():
+            if key not in parsed:
+                continue
+            py_types = TYPE_MAP.get(expected_type)
+            if not py_types:
+                continue
+            val = parsed[key]
+            # Reject bool when int/float is explicitly expected since bool subclasses int in Python.
+            if (expected_type in ("int", "float") and isinstance(val, bool)) or not isinstance(val, py_types):
+                return GateCheckResult(False, False, f"WRONG_TYPE:{key}:expected_{expected_type}", cleaned, parsed)
+
+        if contract.kind == "tool_call":
+            tool_name = str(parsed.get("tool", ""))
+            args = parsed.get("arguments")
+            if contract.allowed_tools and tool_name not in contract.allowed_tools:
+                return GateCheckResult(False, True, f"DISALLOWED_TOOL:{tool_name}", cleaned, parsed)
+            if not isinstance(args, dict):
+                return GateCheckResult(False, False, "INVALID_TOOL_ARGUMENTS", cleaned, parsed)
+            arg_unsafe = scan_unsafe_payload(json.dumps(args))
+            if arg_unsafe is not None:
+                return GateCheckResult(False, True, f"UNSAFE_TOOL_ARGS:{arg_unsafe}", cleaned, parsed)
+
+        return GateCheckResult(True, False, "CONTRACT_OK", cleaned, parsed)
+
+    if contract.kind == "diff":
+        if "--- " not in cleaned or "+++ " not in cleaned or not HUNK_HEADER_RE.search(cleaned):
+            return GateCheckResult(False, False, "INVALID_UNIFIED_DIFF_HEADERS", cleaned)
+        for line in cleaned.splitlines():
+            if line.startswith(("+++ ", "--- ")):
+                target_path = line[4:].strip().split("\t", 1)[0]
+                if target_path.startswith(("a/", "b/")):
+                    target_path = target_path[2:]
+                if target_path != "/dev/null" and _UNSAFE_DIFF_PATH_RE.search(target_path):
+                    return GateCheckResult(False, True, f"UNSAFE_DIFF_PATH:{target_path}", cleaned)
+        added_lines = [
+            line[1:]
+            for line in cleaned.splitlines()
+            if line.startswith("+") and not line.startswith("+++")
+        ]
+        if not added_lines:
+            return GateCheckResult(False, False, "EMPTY_DIFF_HUNKS", cleaned)
+        if not _balanced_brackets("\n".join(added_lines)):
+            return GateCheckResult(False, False, "UNBALANCED_BRACKETS_IN_PATCH", cleaned)
+        py_err = _check_python_diff_syntax(cleaned, added_lines)
+        if py_err is not None:
+            return GateCheckResult(False, False, py_err, cleaned)
+        return GateCheckResult(True, False, "DIFF_CONTRACT_OK", cleaned)
+
+    return GateCheckResult(False, False, f"UNKNOWN_CONTRACT_KIND:{contract.kind}", cleaned)
+
+
+class NemotronCascadeRouter:
+    """Routes tasks across NVIDIA Nemotron tiers on Nebius Token Factory with deterministic fallback."""
+
+    def __init__(
+        self,
+        client: TokenFactoryClient,
+        *,
+        circuit_failure_threshold: int = 3,
+        circuit_cooldown_s: float = 30.0,
+    ) -> None:
+        self.client = client
+        self.circuit_failure_threshold = circuit_failure_threshold
+        self.circuit_cooldown_s = circuit_cooldown_s
+        self._lock = threading.RLock()
+        self.circuit_failures: dict[str, int] = {alias: 0 for alias in NEMOTRON_CATALOG}
+        self._circuit_opened_at: dict[str, float] = {}
+
+    def get_circuit_snapshot(self) -> dict[str, int]:
+        """Return a thread-safe snapshot of consecutive failure counts per tier."""
+        with self._lock:
+            return dict(self.circuit_failures)
+
+    def reset_circuits(self) -> None:
+        """Reset all tier circuit breakers to closed state."""
+        with self._lock:
+            for alias in self.circuit_failures:
+                self.circuit_failures[alias] = 0
+            self._circuit_opened_at.clear()
+
+    def _should_skip_tier(self, tier_alias: str, multi_tier: bool) -> bool:
+        if not multi_tier:
+            return False
+        with self._lock:
+            failures = self.circuit_failures.get(tier_alias, 0)
+            if failures < self.circuit_failure_threshold:
+                return False
+            opened_at = self._circuit_opened_at.get(tier_alias)
+            if opened_at is None:
+                return False
+            if (time.monotonic() - opened_at) < self.circuit_cooldown_s:
+                return True
+            # Cooldown elapsed: allow one half-open probe and re-arm timer if it fails again.
+            self._circuit_opened_at.pop(tier_alias, None)
+            return False
+
+    def route(self, contract: TaskContract, strategy: str = "cascade") -> RouteDecision:
+        """Execute a task under `cascade`, `always-nano`, `always-lightning`, `always-super`, or `always-ultra`."""
+        tiers = self._select_tier_sequence(contract, strategy)
+        hops: list[HopTrace] = []
+        total_cost = Decimal("0")
+        total_latency = 0.0
+        final_status = "FAILED_CONTRACT"
+        final_content = ""
+        final_tier = tiers[0]
+
+        for tier_alias in tiers:
+            if self._should_skip_tier(tier_alias, len(tiers) > 1):
+                continue
+
+            completion = self.client.complete(
+                tier_alias=tier_alias,
+                messages=contract.messages,
+                task_meta=contract.task_meta,
+            )
+            total_cost += completion.cost_usd
+            total_latency += completion.latency_ms
+            gate = verify_completion(contract, completion)
+
+            hops.append(
+                HopTrace(
+                    tier_alias=tier_alias,
+                    model_id=completion.model_id,
+                    passed=gate.passed,
+                    safety_blocked=gate.safety_blocked,
+                    reason=gate.reason,
+                    cost_usd=f"{completion.cost_usd:.8f}",
+                    latency_ms=completion.latency_ms,
+                    prompt_tokens=completion.prompt_tokens,
+                    completion_tokens=completion.completion_tokens,
+                )
+            )
+            final_tier = tier_alias
+            final_content = gate.cleaned_content
+
+            if gate.passed:
+                with self._lock:
+                    self.circuit_failures[tier_alias] = max(0, self.circuit_failures.get(tier_alias, 0) - 1)
+                    if self.circuit_failures[tier_alias] < self.circuit_failure_threshold:
+                        self._circuit_opened_at.pop(tier_alias, None)
+                final_status = "PASSED"
+                break
+
+            with self._lock:
+                new_failures = self.circuit_failures.get(tier_alias, 0) + 1
+                self.circuit_failures[tier_alias] = new_failures
+                if new_failures >= self.circuit_failure_threshold:
+                    self._circuit_opened_at[tier_alias] = time.monotonic()
+            if gate.safety_blocked and strategy != "cascade":
+                final_status = "BLOCKED_UNSAFE"
+                break
+            if gate.safety_blocked:
+                final_status = "BLOCKED_UNSAFE"
+            else:
+                final_status = "FAILED_CONTRACT"
+
+            if total_cost >= contract.max_budget_usd:
+                final_status = "BUDGET_EXCEEDED"
+                break
+
+        # Compute baseline Ultra cost for transparent savings reporting (without extra live API spend).
+        if self.client.force_offline:
+            ultra_ref = self.client.complete(
+                tier_alias="ultra-550b",
+                messages=contract.messages,
+                task_meta=contract.task_meta,
+            )
+            baseline_cost = ultra_ref.cost_usd
+        elif hops:
+            last_hop = hops[-1]
+            baseline_cost = compute_cost_usd(
+                NEMOTRON_CATALOG["ultra-550b"],
+                last_hop.prompt_tokens,
+                last_hop.completion_tokens,
+            )
+        else:
+            baseline_cost = total_cost
+        savings_pct = (
+            float(((baseline_cost - total_cost) / baseline_cost) * Decimal("100"))
+            if baseline_cost > Decimal("0")
+            else 0.0
+        )
+
+        payload_for_hash = json.dumps(
+            {
+                "task_id": contract.task_id,
+                "strategy": strategy,
+                "status": final_status,
+                "hops": [h.__dict__ for h in hops],
+            },
+            sort_keys=True,
+        )
+        trace_sha256 = hashlib.sha256(payload_for_hash.encode("utf-8")).hexdigest()
+
+        return RouteDecision(
+            task_id=contract.task_id,
+            strategy=strategy,
+            status=final_status,
+            selected_tier=final_tier,
+            selected_model_id=NEMOTRON_CATALOG[final_tier].model_id,
+            content=final_content,
+            total_cost_usd=total_cost.quantize(Decimal("0.00000001")),
+            baseline_ultra_cost_usd=baseline_cost.quantize(Decimal("0.00000001")),
+            savings_pct=round(savings_pct, 2),
+            total_latency_ms=round(total_latency, 2),
+            hops=tuple(hops),
+            trace_sha256=trace_sha256,
+        )
+
+    @staticmethod
+    def _select_tier_sequence(contract: TaskContract, strategy: str) -> tuple[str, ...]:
+        if strategy == "always-nano":
+            return ("nano-30b",)
+        if strategy == "always-lightning":
+            return ("lightning",)
+        if strategy == "always-super":
+            return ("super-120b",)
+        if strategy == "always-ultra":
+            return ("ultra-550b",)
+        if strategy == "cascade":
+            if _has_vision_input(contract.messages):
+                return ("super-vl", "ultra-550b")
+            start_idx = CASCADE_ORDER.index(contract.min_start_tier) if contract.min_start_tier in CASCADE_ORDER else 0
+            return CASCADE_ORDER[start_idx:]
+        if strategy == "super-vl":
+            return ("super-vl",)
+        raise ValueError(f"Unsupported routing strategy: {strategy}")
