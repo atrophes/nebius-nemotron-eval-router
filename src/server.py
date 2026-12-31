@@ -8,6 +8,7 @@ from decimal import Decimal, InvalidOperation
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import threading
 import time
 from typing import Any
@@ -17,7 +18,7 @@ from src.benchmark import run_benchmark
 from src.router import TYPE_MAP, NemotronCascadeRouter, RouteDecision, TaskContract, verify_completion
 from src.token_factory import CASCADE_ORDER, NEMOTRON_CATALOG, CompletionResult, TokenFactoryClient, compute_cost_usd
 
-APP_VERSION = "0.8.0"
+APP_VERSION = "0.9.0"
 MAX_BODY_BYTES = 1_048_576
 VALID_KINDS = {"json", "tool_call", "diff"}
 VALID_STRATEGIES = {"cascade", "always-nano", "always-lightning", "always-super", "always-ultra", "super-vl"}
@@ -47,6 +48,7 @@ class RouterTelemetry:
             "BLOCKED_UNSAFE": 0,
             "FAILED_CONTRACT": 0,
             "BUDGET_EXCEEDED": 0,
+            "CIRCUIT_OPEN": 0,
         }
         self.tier_hops: dict[str, int] = {alias: 0 for alias in NEMOTRON_CATALOG}
         self.total_cost_usd = Decimal("0")
@@ -262,7 +264,7 @@ HTML_PAGE = """<!doctype html>
   button:hover { background: #0369a1; }
   .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.78rem; font-weight: 700; }
   .PASSED { background: rgba(34,197,94,.18); color: var(--ok); }
-  .BLOCKED_UNSAFE { background: rgba(239,68,68,.18); color: var(--bad); }
+  .BLOCKED_UNSAFE, .CIRCUIT_OPEN { background: rgba(239,68,68,.18); color: var(--bad); }
   .FAILED_CONTRACT, .BUDGET_EXCEEDED { background: rgba(245,158,11,.18); color: var(--warn); }
   pre { background: #070b16; border: 1px solid var(--border); border-radius: 8px; padding: 12px; overflow-x: auto; font-size: 0.84rem; }
   pre, code, td { overflow-wrap: anywhere; }
@@ -340,6 +342,7 @@ HTML_PAGE = """<!doctype html>
           <option value="BLOCKED_UNSAFE">BLOCKED_UNSAFE</option>
           <option value="FAILED_CONTRACT">FAILED_CONTRACT</option>
           <option value="BUDGET_EXCEEDED">BUDGET_EXCEEDED</option>
+          <option value="CIRCUIT_OPEN">CIRCUIT_OPEN</option>
         </select>
         <a href="/api/export/report" download="nemotronspec_eval_report.md" style="display:inline-block;padding:8px 14px;border-radius:8px;border:1px solid #0ea5e9;background:#0f172a;color:#38bdf8;font-size:0.85rem;font-weight:600;text-decoration:none">Export Report (.md)</a>
         <a href="/api/export/report?format=json" download="nemotronspec_eval_report.json" style="display:inline-block;padding:8px 14px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#cbd5e1;font-size:0.85rem;font-weight:600;text-decoration:none">Export Report (.json)</a>
@@ -616,6 +619,23 @@ def _parse_contract_overrides(
     }, None
 
 
+def _parse_sampling_params(src: dict[str, Any]) -> tuple[float, int, str | None]:
+    """Validate optional OpenAI temperature [0.0, 2.0] and max_tokens [1, 131072] parameters."""
+    raw_temp = src.get("temperature", 0.0)
+    if isinstance(raw_temp, bool) or not isinstance(raw_temp, (int, float)):
+        return 0.0, 1024, "temperature_must_be_number"
+    temp = float(raw_temp)
+    if not math.isfinite(temp) or temp < 0.0 or temp > 2.0:
+        return 0.0, 1024, "temperature_out_of_range"
+
+    raw_max = src.get("max_tokens", 1024)
+    if isinstance(raw_max, bool) or not isinstance(raw_max, int):
+        return 0.0, 1024, "max_tokens_must_be_integer"
+    if raw_max < 1 or raw_max > 131_072:
+        return 0.0, 1024, "max_tokens_out_of_range"
+    return temp, raw_max, None
+
+
 def _resolve_strategy(model_param: str) -> str:
     raw = (model_param or "cascade").strip()
     lower = raw.lower()
@@ -648,7 +668,14 @@ class StudioHandler(BaseHTTPRequestHandler):
         for header_name, header_val in SECURITY_HEADERS:
             self.send_header(header_name, header_val)
 
-    def _send_json(self, status: int, payload: Any, headers: dict[str, str] | None = None) -> None:
+    def _send_json(
+        self,
+        status: int,
+        payload: Any,
+        headers: dict[str, str] | None = None,
+        *,
+        head_only: bool = False,
+    ) -> None:
         raw = json.dumps(payload).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -658,16 +685,25 @@ class StudioHandler(BaseHTTPRequestHandler):
             for k, v in headers.items():
                 self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(raw)
+        if not head_only:
+            self.wfile.write(raw)
 
-    def _send_text(self, status: int, content_type: str, text: str) -> None:
+    def _send_text(
+        self,
+        status: int,
+        content_type: str,
+        text: str,
+        *,
+        head_only: bool = False,
+    ) -> None:
         raw = text.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self._write_security_headers()
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
-        self.wfile.write(raw)
+        if not head_only:
+            self.wfile.write(raw)
 
     def _parse_request_target(self) -> tuple[str, dict[str, list[str]]] | None:
         try:
@@ -677,7 +713,13 @@ class StudioHandler(BaseHTTPRequestHandler):
             return None
         return parsed.path, parse_qs(parsed.query)
 
+    def do_HEAD(self) -> None:  # noqa: N802
+        self._dispatch_get_or_head(head_only=True)
+
     def do_GET(self) -> None:  # noqa: N802
+        self._dispatch_get_or_head(head_only=False)
+
+    def _dispatch_get_or_head(self, *, head_only: bool) -> None:
         target = self._parse_request_target()
         if target is None:
             return
@@ -698,11 +740,12 @@ class StudioHandler(BaseHTTPRequestHandler):
                     "circuit_failures": self.router.get_circuit_snapshot(),
                     "circuit_states": self.router.get_circuit_states(),
                 },
+                head_only=head_only,
             )
             return
         if req_path == "/":
             html = HTML_PAGE.replace("__SCENARIOS_JSON__", json.dumps(PRESET_SCENARIOS))
-            self._send_text(HTTPStatus.OK, "text/html; charset=utf-8", html)
+            self._send_text(HTTPStatus.OK, "text/html; charset=utf-8", html, head_only=head_only)
             return
         if req_path == "/metrics":
             self._send_text(
@@ -712,6 +755,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                     self.router.get_circuit_snapshot(),
                     self.router.get_circuit_states(),
                 ),
+                head_only=head_only,
             )
             return
         if req_path == "/api/traces":
@@ -725,12 +769,12 @@ class StudioHandler(BaseHTTPRequestHandler):
                 try:
                     limit = max(0, min(50, int(raw_limit)))
                 except ValueError:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_limit"})
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_limit"}, head_only=head_only)
                     return
                 snap["recent_traces"] = snap["recent_traces"][:limit]
             snap["circuit_failures"] = self.router.get_circuit_snapshot()
             snap["circuit_states"] = self.router.get_circuit_states()
-            self._send_json(HTTPStatus.OK, snap)
+            self._send_json(HTTPStatus.OK, snap, head_only=head_only)
             return
         if req_path == "/v1/models":
             models = [{"id": "cascade", "object": "model", "owned_by": "nemotronspec"}]
@@ -738,7 +782,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                 {"id": m.model_id, "object": "model", "owned_by": "nvidia-nebius", "alias": m.alias}
                 for m in NEMOTRON_CATALOG.values()
             )
-            self._send_json(HTTPStatus.OK, {"object": "list", "data": models})
+            self._send_json(HTTPStatus.OK, {"object": "list", "data": models}, head_only=head_only)
             return
         if req_path == "/api/models":
             self._send_json(
@@ -756,10 +800,11 @@ class StudioHandler(BaseHTTPRequestHandler):
                         for m in NEMOTRON_CATALOG.values()
                     ],
                 },
+                head_only=head_only,
             )
             return
         if req_path == "/api/benchmark":
-            self._send_json(HTTPStatus.OK, run_benchmark(self.client))
+            self._send_json(HTTPStatus.OK, run_benchmark(self.client), head_only=head_only)
             return
         if req_path == "/api/export/report":
             fmt = ((query.get("format") or ["md"])[0]).strip().lower()
@@ -774,6 +819,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                         "telemetry": self.telemetry.snapshot(),
                         "circuit_states": self.router.get_circuit_states(),
                     },
+                    head_only=head_only,
                 )
                 return
             md = self.telemetry.export_markdown_report(bench)
@@ -784,9 +830,10 @@ class StudioHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Disposition", 'attachment; filename="nemotronspec_eval_report.md"')
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
-            self.wfile.write(raw)
+            if not head_only:
+                self.wfile.write(raw)
             return
-        self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"}, head_only=head_only)
 
     def do_POST(self) -> None:  # noqa: N802
         target = self._parse_request_target()
@@ -808,8 +855,13 @@ class StudioHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "payload_too_large"}, headers={"Connection": "close"})
             return
+        raw_bytes = self.rfile.read(length)
+        if len(raw_bytes) != length:
+            self.close_connection = True
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "truncated_request_body"}, headers={"Connection": "close"})
+            return
         try:
-            body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            body = json.loads(raw_bytes.decode("utf-8") or "{}")
         except (json.JSONDecodeError, UnicodeDecodeError):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json_body"})
             return
@@ -894,6 +946,10 @@ class StudioHandler(BaseHTTPRequestHandler):
             if err or parsed_fields is None:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": err})
                 return
+            temp, max_toks, samp_err = _parse_sampling_params(body)
+            if samp_err:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": samp_err})
+                return
             raw_tools = body.get("tools")
             if raw_tools is not None and (not isinstance(raw_tools, list) or not all(isinstance(t, dict) for t in raw_tools)):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "tools_must_be_object_list"})
@@ -909,6 +965,8 @@ class StudioHandler(BaseHTTPRequestHandler):
                 tools=tuple(raw_tools or ()),
                 max_budget_usd=parsed_fields["max_budget_usd"],
                 min_start_tier=parsed_fields["min_start_tier"],
+                temperature=temp,
+                max_tokens=max_toks,
                 task_meta=parsed_fields["task_meta"] or {},
             )
             decision = self.router.route(contract, strategy=strategy)
@@ -1012,6 +1070,10 @@ class StudioHandler(BaseHTTPRequestHandler):
         if err or parsed_fields is None:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": err or "invalid_contract", "type": "invalid_request_error"}})
             return
+        temp, max_toks, samp_err = _parse_sampling_params(body)
+        if samp_err:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": samp_err, "type": "invalid_request_error"}})
+            return
 
         tool_names = [
             (t.get("function") or {}).get("name") if isinstance(t.get("function"), dict) else t.get("name")
@@ -1037,6 +1099,8 @@ class StudioHandler(BaseHTTPRequestHandler):
             response_format=raw_response_format,
             max_budget_usd=parsed_fields["max_budget_usd"],
             min_start_tier=parsed_fields["min_start_tier"],
+            temperature=temp,
+            max_tokens=max_toks,
             task_meta=task_meta,
         )
         strategy = _resolve_strategy(str(body.get("model", "cascade")))
@@ -1049,7 +1113,7 @@ class StudioHandler(BaseHTTPRequestHandler):
             "X-Nemotron-Savings-Pct": str(decision.savings_pct),
             "X-Nemotron-Trace-SHA256": decision.trace_sha256,
         }
-        if decision.status in ("BLOCKED_UNSAFE", "FAILED_CONTRACT", "BUDGET_EXCEEDED"):
+        if decision.status in ("BLOCKED_UNSAFE", "FAILED_CONTRACT", "BUDGET_EXCEEDED", "CIRCUIT_OPEN"):
             last_reason = decision.hops[-1].reason if decision.hops else decision.status
             if decision.status == "BLOCKED_UNSAFE":
                 err_status = HTTPStatus.BAD_REQUEST
@@ -1061,6 +1125,12 @@ class StudioHandler(BaseHTTPRequestHandler):
                 err_type = "budget_exceeded"
                 err_code = "budget_exceeded"
                 err_msg = f"NemotronSpec budget ceiling exceeded: {last_reason}"
+            elif decision.status == "CIRCUIT_OPEN":
+                err_status = HTTPStatus.SERVICE_UNAVAILABLE
+                err_type = "circuit_open"
+                err_code = "circuit_open"
+                err_msg = "NemotronSpec fail-closed: all candidate tier circuits are currently open"
+                common_headers["Retry-After"] = "30"
             else:
                 err_status = HTTPStatus.UNPROCESSABLE_ENTITY
                 err_type = "contract_verification_failed"

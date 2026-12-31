@@ -611,7 +611,7 @@ def test_v050_multi_tool_calls_backslash_diff_sse_tools_and_fail_closed_contract
             assert resp.headers.get("X-Frame-Options") == "DENY"
             assert resp.headers.get("Referrer-Policy") == "no-referrer"
             health_payload = json.loads(resp.read().decode("utf-8"))
-            assert health_payload["version"] == "0.8.0"
+            assert health_payload["version"] == "0.9.0"
             assert health_payload["circuit_states"]["nano-30b"]["state"] == "closed"
 
         # Streaming SSE with tools emits OpenAI delta.tool_calls + finish_reason="tool_calls"
@@ -842,7 +842,7 @@ def test_v060_preamble_tool_call_unclosed_think_timestamped_diff_and_json_export
 
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/export/report?format=json", timeout=5) as resp:
             jrep = json.loads(resp.read().decode("utf-8"))
-            assert jrep["version"] == "0.8.0"
+            assert jrep["version"] == "0.9.0"
             assert jrep["telemetry"]["requests_total"] == 1
 
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/export/report", timeout=5) as resp:
@@ -1182,6 +1182,150 @@ def test_v080_multihunk_py_diff_json_schema_enum_verify_and_metrics() -> None:
         assert resp_413.status == 413
         assert resp_413.getheader("Connection") == "close"
         conn.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_v090_circuit_recovery_async_diff_symlink_head_and_sampling_params() -> None:
+    # 1. Half-open probe passing must reset circuit_failures to 0 even after >threshold failures,
+    #    and skipping all open tiers must yield CIRCUIT_OPEN instead of FAILED_CONTRACT.
+    class SpyClient(TokenFactoryClient):
+        def __init__(self) -> None:
+            super().__init__(force_offline=True)
+            self.seen_sampling: list[tuple[float, int]] = []
+
+        def complete(self, **kwargs):  # type: ignore[override]
+            self.seen_sampling.append((kwargs.get("temperature", 0.0), kwargs.get("max_tokens", 1024)))
+            return super().complete(**kwargs)
+
+    spy = SpyClient()
+    router = NemotronCascadeRouter(spy, circuit_failure_threshold=2, circuit_cooldown_s=0.05)
+    with router._lock:
+        for alias in ("nano-30b", "lightning", "super-120b", "ultra-550b"):
+            router.circuit_failures[alias] = 4  # above threshold=2 (simulates failed probes)
+            router._circuit_opened_at[alias] = time.monotonic()
+
+    open_decision = router.route(
+        TaskContract(task_id="all-open", kind="json", messages=[{"role": "user", "content": "status"}]),
+        strategy="cascade",
+    )
+    assert open_decision.status == "CIRCUIT_OPEN"
+    assert open_decision.hops == ()
+
+    time.sleep(0.07)
+    recovered = router.route(
+        TaskContract(
+            task_id="probe-recover",
+            kind="json",
+            messages=[{"role": "user", "content": "status"}],
+            required_keys=("status",),
+            temperature=0.35,
+            max_tokens=320,
+        ),
+        strategy="cascade",
+    )
+    assert recovered.status == "PASSED"
+    assert recovered.selected_tier == "nano-30b"
+    assert router.get_circuit_snapshot()["nano-30b"] == 1
+    assert router.get_circuit_states()["nano-30b"]["state"] == "closed"
+    assert spy.seen_sampling[0] == (0.35, 320)
+
+    # 2. Async Python diff hunks must pass AST check, while git symlink/binary patches fail closed.
+    diff_contract = TaskContract(task_id="async-diff", kind="diff", messages=[{"role": "user", "content": "patch"}])
+    async_ok = CompletionResult(
+        "nano-30b",
+        "m",
+        "--- a/app/client.py\n+++ b/app/client.py\n@@ -12,2 +12,4 @@\n+    res = await fetch_json(url)\n+    return res\n",
+        15,
+        15,
+        compute_cost_usd(NEMOTRON_CATALOG["nano-30b"], 15, 15),
+        8.0,
+        "offline-sim",
+    )
+    assert verify_completion(diff_contract, async_ok).passed is True
+
+    symlink_diff = CompletionResult(
+        "nano-30b",
+        "m",
+        "diff --git a/pwn b/pwn\nnew file mode 120000\n--- /dev/null\n+++ b/pwn\n@@ -0,0 +1 @@\n+/etc/passwd\n",
+        10,
+        10,
+        compute_cost_usd(NEMOTRON_CATALOG["nano-30b"], 10, 10),
+        5.0,
+        "offline-sim",
+    )
+    sym_gate = verify_completion(diff_contract, symlink_diff)
+    assert sym_gate.safety_blocked is True
+    assert sym_gate.reason == "UNSAFE_DIFF_SYMLINK_MODE"
+
+    binary_diff = CompletionResult(
+        "nano-30b",
+        "m",
+        "diff --git a/bin.dat b/bin.dat\nGIT binary patch\nliteral 4\nLcmZQzU|<0R00031\n",
+        10,
+        10,
+        compute_cost_usd(NEMOTRON_CATALOG["nano-30b"], 10, 10),
+        5.0,
+        "offline-sim",
+    )
+    bin_gate = verify_completion(diff_contract, binary_diff)
+    assert bin_gate.safety_blocked is True
+    assert bin_gate.reason == "UNSAFE_DIFF_BINARY_PATCH"
+
+    # 3. Gateway HEAD probes, sampling param validation, 503 CIRCUIT_OPEN, and truncated POST guard.
+    srv = create_server(host="127.0.0.1", port=0)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = srv.server_address[1]
+        for head_path in ("/healthz", "/metrics", "/v1/models"):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("HEAD", head_path)
+            hresp = conn.getresponse()
+            hbody = hresp.read()
+            assert hresp.status == 200
+            assert int(hresp.getheader("Content-Length") or "0") > 0
+            assert hbody == b""
+            conn.close()
+
+        for bad_payload in (
+            {"model": "cascade", "messages": [{"role": "user", "content": "hi"}], "temperature": True},
+            {"model": "cascade", "messages": [{"role": "user", "content": "hi"}], "temperature": 2.5},
+            {"model": "cascade", "messages": [{"role": "user", "content": "hi"}], "max_tokens": True},
+            {"model": "cascade", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 0},
+        ):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/v1/chat/completions",
+                data=json.dumps(bad_payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(req, timeout=5)
+                raise AssertionError(f"Expected 400 for {bad_payload}")
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 400
+
+        handler_cls = srv.RequestHandlerClass
+        with handler_cls.router._lock:
+            for alias in ("nano-30b", "lightning", "super-120b", "ultra-550b"):
+                handler_cls.router.circuit_failures[alias] = handler_cls.router.circuit_failure_threshold
+                handler_cls.router._circuit_opened_at[alias] = time.monotonic()
+
+        open_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps({"model": "cascade", "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(open_req, timeout=5)
+            raise AssertionError("Expected HTTP 503 when all tier circuits are open")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 503
+            assert exc.headers.get("Retry-After") == "30"
+            assert json.loads(exc.read().decode("utf-8"))["error"]["code"] == "circuit_open"
     finally:
         srv.shutdown()
         srv.server_close()

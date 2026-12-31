@@ -133,6 +133,8 @@ class TaskContract:
     response_format: dict[str, Any] | None = None
     max_budget_usd: Decimal = Decimal("0.02")
     min_start_tier: str = "nano-30b"
+    temperature: float = 0.0
+    max_tokens: int = 1024
     task_meta: dict[str, Any] = field(default_factory=dict)
 
 
@@ -318,6 +320,17 @@ def _check_python_diff_syntax(cleaned_diff: str) -> str | None:
                 continue
             return "PYTHON_AST_SYNTAX_ERROR:indentation"
         except SyntaxError as exc:
+            if "outside async function" in (exc.msg or ""):
+                async_probe = f"async def _nemotron_diff_probe():\n{indented}\n"
+                try:
+                    ast.parse(async_probe)
+                    continue
+                except IndentationError as async_exc:
+                    if "expected an indented block" in (async_exc.msg or "") and snippet.rstrip().endswith(":"):
+                        continue
+                    return "PYTHON_AST_SYNTAX_ERROR:indentation"
+                except SyntaxError as async_exc:
+                    return f"PYTHON_AST_SYNTAX_ERROR:{async_exc.msg}"
             return f"PYTHON_AST_SYNTAX_ERROR:{exc.msg}"
     return None
 
@@ -476,6 +489,10 @@ def verify_completion(contract: TaskContract, completion: CompletionResult) -> G
         return GateCheckResult(True, False, "CONTRACT_OK", cleaned, parsed)
 
     if contract.kind == "diff":
+        if re.search(r"^(?:new|deleted)\s+file\s+mode\s+120000\b", cleaned, re.M):
+            return GateCheckResult(False, True, "UNSAFE_DIFF_SYMLINK_MODE", cleaned)
+        if re.search(r"^GIT binary patch\b", cleaned, re.M):
+            return GateCheckResult(False, True, "UNSAFE_DIFF_BINARY_PATCH", cleaned)
         if "--- " not in cleaned or "+++ " not in cleaned or not HUNK_HEADER_RE.search(cleaned):
             return GateCheckResult(False, False, "INVALID_UNIFIED_DIFF_HEADERS", cleaned)
         for line in cleaned.splitlines():
@@ -592,6 +609,8 @@ class NemotronCascadeRouter:
                 "tier_alias": tier_alias,
                 "messages": contract.messages,
                 "task_meta": contract.task_meta,
+                "temperature": contract.temperature,
+                "max_tokens": contract.max_tokens,
             }
             if contract.tools:
                 complete_kwargs["tools"] = contract.tools
@@ -629,9 +648,16 @@ class NemotronCascadeRouter:
                 with self._lock:
                     if is_probe:
                         self._half_open_probing.discard(tier_alias)
-                    self.circuit_failures[tier_alias] = max(0, self.circuit_failures.get(tier_alias, 0) - 1)
-                    if self.circuit_failures[tier_alias] < self.circuit_failure_threshold:
+                        self.circuit_failures[tier_alias] = max(
+                            0,
+                            min(self.circuit_failures.get(tier_alias, 0) - 1, self.circuit_failure_threshold - 1),
+                        )
                         self._circuit_opened_at.pop(tier_alias, None)
+                    else:
+                        dec_failures = max(0, self.circuit_failures.get(tier_alias, 0) - 1)
+                        self.circuit_failures[tier_alias] = dec_failures
+                        if dec_failures < self.circuit_failure_threshold:
+                            self._circuit_opened_at.pop(tier_alias, None)
                 final_status = "PASSED"
                 final_tool_calls = gate.verified_tool_calls
                 break
@@ -655,23 +681,26 @@ class NemotronCascadeRouter:
                 final_status = "BUDGET_EXCEEDED"
                 break
 
+        if not hops:
+            final_status = "CIRCUIT_OPEN"
+
         # Compute baseline Ultra cost for transparent savings reporting (without extra live API spend).
-        if self.client.force_offline:
+        if not hops:
+            baseline_cost = Decimal("0")
+        elif self.client.force_offline:
             ultra_ref = self.client.complete(
                 tier_alias="ultra-550b",
                 messages=contract.messages,
                 task_meta=contract.task_meta,
             )
             baseline_cost = ultra_ref.cost_usd
-        elif hops:
+        else:
             last_hop = hops[-1]
             baseline_cost = compute_cost_usd(
                 NEMOTRON_CATALOG["ultra-550b"],
                 last_hop.prompt_tokens,
                 last_hop.completion_tokens,
             )
-        else:
-            baseline_cost = total_cost
         savings_pct = (
             float(((baseline_cost - total_cost) / baseline_cost) * Decimal("100"))
             if baseline_cost > Decimal("0")
